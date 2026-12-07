@@ -5,35 +5,58 @@ import plugin, {
   ANTHROPIC_VERSION,
   API_URL,
   buildDeepRequestBody,
+  buildImageSearchRequestBody,
+  buildNativeSearchBody,
+  buildReadUrlRequestBody,
   buildRequestBody,
+  buildResponsesRequestBody,
   DEEP_SYSTEM_PROMPT,
   DEFAULT_COUNT,
   DEFAULT_DEEP_MODEL,
   DEFAULT_MAX_USES,
   DEFAULT_PROVIDER,
+  DEFAULT_RESPONSES_MODEL,
   DEFAULT_THINKING_BUDGET,
   dedupeSources,
   extractAnswerAndSources,
+  extractResponsesAnswerAndSources,
   FETCH_URL,
+  IMAGE_SEARCH_DEFAULT_QUERY,
+  imageSearch,
   MAX_COUNT,
+  MAX_IMAGE_DATA_URL_LENGTH,
+  MAX_ORI_QUESTION_LENGTH,
+  MAX_RESOURCE_URL_LENGTH,
   mapNativeResults,
   PROVIDER_PRESETS,
+  parseImageUrl,
+  READ_URL_DEFAULT_QUESTION,
+  READ_URL_SYSTEM_PROMPT,
+  READ_URL_TOOL_TYPE,
+  RESPONSES_MAX_OUTPUT_TOKENS,
+  RESPONSES_URL,
+  readUrlPage,
   resolveApiKey,
   resolveCount,
   resolveDeepEndpoint,
   resolveDeepModel,
   resolveEndpoint,
   resolveFetchCount,
+  resolveLocalization,
   resolveMaxUses,
   resolveModel,
   resolveNeedContent,
+  resolveOriQuestion,
   resolveProvider,
+  resolveResponsesEndpoint,
+  resolveResponsesModel,
   resolveSearchApi,
   resolveSearchBaseUrl,
   resolveThinking,
   resolveThinkingBudget,
   SEARCH_URL,
   supportsDeepSearch,
+  supportsResponses,
   toContent,
   toResults,
   toSourceObjects,
@@ -55,6 +78,10 @@ const ENV_KEYS = [
   "WEBSEARCH_COUNT",
   "WEBSEARCH_NEED_CONTENT",
   "WEBSEARCH_FETCH",
+  "WEBSEARCH_ORI_QUESTION",
+  "WEBSEARCH_LOCALIZATION",
+  "WEBSEARCH_RESPONSES_MODEL",
+  "WEBSEARCH_RESPONSES_BASE_URL",
 ]
 
 const savedEnv = {}
@@ -1318,6 +1345,14 @@ test("resolveEndpoint maps providers and honours baseUrl", () => {
     resolveEndpoint({ provider: "anthropic", baseUrl: "http://x/v1/messages" }),
     "http://x/v1/messages",
   )
+  assert.equal(
+    resolveEndpoint({ provider: "anthropic", baseUrl: "https://x/v1/messages//" }),
+    "https://x/v1/messages",
+  )
+  assert.equal(
+    resolveEndpoint({ provider: "custom", baseUrl: "https://proxy.example/v1/messages/" }),
+    "https://proxy.example/v1/messages",
+  )
   assert.throws(() => resolveEndpoint({ provider: "custom" }), /baseUrl/)
 })
 
@@ -1390,7 +1425,7 @@ test("setup registers the Code Mode tool", async () => {
   }
   await plugin.setup(fake)
   assert.equal(namespaced?.name, "websearch")
-  assert.deepEqual(Object.keys(tools).sort(), ["deep_search", "search"])
+  assert.deepEqual(Object.keys(tools).sort(), ["deep_search", "image_search", "read_url", "search"])
   assert.deepEqual(tools.search.options, {
     namespace: "websearch",
     codemode: true,
@@ -1407,6 +1442,36 @@ test("setup registers the Code Mode tool", async () => {
   })
   assert.deepEqual(tools.deep_search.input.required, ["query"])
   assert.ok(tools.deep_search.output)
+
+  const item = tools.search.output.properties.sources.items
+  assert.deepEqual(item.required, ["url", "title"])
+  assert.deepEqual(Object.keys(item.properties).sort(), [
+    "authority",
+    "content",
+    "imageUrl",
+    "published",
+    "siteName",
+    "title",
+    "url",
+  ])
+  assert.equal(item.additionalProperties, undefined)
+
+  for (const name of ["read_url", "image_search"]) {
+    assert.deepEqual(tools[name].options, {
+      namespace: "websearch",
+      codemode: true,
+      pinned: true,
+      permission: "websearch",
+    })
+    assert.ok(tools[name].output)
+  }
+  assert.deepEqual(tools.read_url.input.required, ["url"])
+  assert.equal("question" in tools.read_url.input.properties, true)
+  assert.equal("additionalProperties" in tools.read_url.input, true)
+  assert.deepEqual(tools.image_search.input.required, ["imageUrl"])
+  assert.equal("query" in tools.image_search.input.properties, true)
+  assert.match(tools.read_url.description, /page/i)
+  assert.match(tools.image_search.description, /image/i)
 })
 
 test("Code Mode tool returns structured output and text content", async () => {
@@ -2025,6 +2090,47 @@ test("native mode validates its configuration at setup", async () => {
       ),
     /cannot use api\.openai\.com/,
   )
+})
+
+test("invalid searchBaseUrl fails setup even when another backend is active", async () => {
+  let reached = false
+  const fake = (options) => ({
+    options,
+    websearch: {
+      async transform() {
+        reached = true
+        throw new Error("must not be reached")
+      },
+    },
+  })
+  await assert.rejects(
+    () =>
+      plugin.setup(
+        fake({
+          searchApi: "messages",
+          provider: "deepseek",
+          apiKey: "k",
+          searchBaseUrl: "not a url",
+        }),
+      ),
+    /Invalid searchBaseUrl/,
+  )
+  assert.equal(reached, false)
+
+  process.env.WEBSEARCH_SEARCH_BASE_URL = "https://native.example/v1"
+  await assert.rejects(
+    () => plugin.setup(fake({ searchApi: "messages", apiKey: "k" })),
+    /without \/v1/,
+  )
+  assert.equal(reached, false)
+
+  const valid = await registerWith({
+    searchApi: "messages",
+    apiKey: "k",
+    model: "m",
+    searchBaseUrl: "https://native.example",
+  })
+  assert.equal(valid.id, "deepseek")
 })
 
 test("Code Mode tool returns native results with an empty answer", async () => {
@@ -3507,11 +3613,11 @@ test("resolveSearchApi accepts deep from options and env", () => {
   delete process.env.WEBSEARCH_SEARCH_API
   assert.throws(
     () => resolveSearchApi({ searchApi: "thinking" }),
-    /Invalid searchApi: expected "messages", "native", or "deep"/,
+    /Invalid searchApi: expected "messages", "native", "deep", or "responses"/,
   )
   assert.throws(
     () => resolveSearchApi({ searchApi: 5 }),
-    /Invalid searchApi: expected "messages", "native", or "deep"/,
+    /Invalid searchApi: expected "messages", "native", "deep", or "responses"/,
   )
 })
 
@@ -3930,6 +4036,79 @@ test("deep setup validates the endpoint and skips the model", async () => {
   assert.equal(modelCalls, 0)
 })
 
+test("deep and responses setup reject invalid deep keys", async () => {
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    throw new Error("must not be called")
+  }
+  for (const searchApi of ["deep", "responses"]) {
+    await assert.rejects(
+      () => registerWith({ searchApi, apiKey: "k", deepApiKey: "bad\nkey" }),
+      /invalid characters/,
+    )
+    await assert.rejects(
+      () => registerWith({ searchApi, apiKey: "k", deepApiKey: "bad key" }),
+      /invalid characters/,
+    )
+  }
+  process.env.WEBSEARCH_DEEP_API_KEY = "bad\nkey"
+  await assert.rejects(() => registerWith({ searchApi: "deep", apiKey: "k" }), /invalid characters/)
+  await assert.rejects(
+    () => registerWith({ searchApi: "responses", apiKey: "k" }),
+    /invalid characters/,
+  )
+  assert.equal(calls, 0)
+})
+
+test("malformed deepBaseUrl or baseUrl fails setup in deep-capable modes", async () => {
+  let reached = false
+  const fake = (options) => ({
+    options,
+    websearch: {
+      async transform() {
+        reached = true
+        throw new Error("must not be reached")
+      },
+    },
+  })
+  await assert.rejects(
+    () =>
+      plugin.setup(
+        fake({
+          searchApi: "messages",
+          provider: "deepseek",
+          apiKey: "k",
+          model: "m",
+          deepBaseUrl: "not a url",
+        }),
+      ),
+    /Invalid deepBaseUrl/,
+  )
+  assert.equal(reached, false)
+
+  await assert.rejects(
+    () =>
+      plugin.setup(
+        fake({
+          searchApi: "responses",
+          apiKey: "k",
+          baseUrl: "https://proxy.example",
+        }),
+      ),
+    /full \/v1\/messages endpoint/,
+  )
+  assert.equal(reached, false)
+
+  const anthropic = await registerWith({
+    provider: "anthropic",
+    apiKey: "k",
+    model: "m",
+    baseUrl: "https://api.anthropic.com/v1/messages",
+  })
+  assert.equal(anthropic.id, "anthropic")
+})
+
 test("deep key separation is required when proxy origins differ", async () => {
   const register = async (options) => {
     let captured
@@ -4006,7 +4185,12 @@ test("deep_search is omitted when proxy/deep key separation is missing", async (
   assert.deepEqual(Object.keys(withoutKey), ["search"])
 
   const withKey = await registerTools({ ...base, deepApiKey: "deep-key" })
-  assert.deepEqual(Object.keys(withKey).sort(), ["deep_search", "search"])
+  assert.deepEqual(Object.keys(withKey).sort(), [
+    "deep_search",
+    "image_search",
+    "read_url",
+    "search",
+  ])
 
   await assert.rejects(
     () =>
@@ -4020,6 +4204,50 @@ test("deep_search is omitted when proxy/deep key separation is missing", async (
       }),
     /deepApiKey/,
   )
+})
+
+test("read_url and image_search enforce proxy/deep key separation", async () => {
+  const ctx = { websearch: { transform() {} } }
+  const base = {
+    searchApi: "native",
+    searchBaseUrl: "https://native-proxy.example",
+    deepBaseUrl: "https://deep-host.example/v1/messages",
+    apiKey: "proxy-key",
+  }
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    throw new Error("must not be called")
+  }
+  await assert.rejects(() => readUrlPage(ctx, base, "https://example.com", "q"), /deepApiKey/)
+  await assert.rejects(() => imageSearch(ctx, base, "https://example.com/i.png", "q"), /deepApiKey/)
+  assert.equal(calls, 0)
+
+  const withoutKey = await registerTools(base)
+  assert.deepEqual(Object.keys(withoutKey), ["search"])
+  const withKey = await registerTools({ ...base, deepApiKey: "deep-key" })
+  assert.deepEqual(Object.keys(withKey).sort(), [
+    "deep_search",
+    "image_search",
+    "read_url",
+    "search",
+  ])
+})
+
+test("invalid deep key characters suppress deep-key tools", async () => {
+  const tools = await registerTools({
+    searchApi: "native",
+    apiKey: "k",
+    deepApiKey: "bad\nkey",
+  })
+  assert.deepEqual(Object.keys(tools), ["search"])
+  assert.equal(tools.deep_search, undefined)
+  assert.equal(tools.read_url, undefined)
+  assert.equal(tools.image_search, undefined)
+
+  process.env.WEBSEARCH_DEEP_API_KEY = "bad\nkey"
+  const fromEnv = await registerTools({ searchApi: "native", apiKey: "k" })
+  assert.deepEqual(Object.keys(fromEnv), ["search"])
 })
 
 test("deep runtime enforces key separation after config changes", async () => {
@@ -4209,7 +4437,7 @@ test("deep execution honours deepModel and the 8192 query cap", async () => {
 
 test("Code Mode deep_search runs deep research in native mode", async () => {
   const tools = await registerTools({ searchApi: "native", apiKey: "k" })
-  assert.deepEqual(Object.keys(tools).sort(), ["deep_search", "search"])
+  assert.deepEqual(Object.keys(tools).sort(), ["deep_search", "image_search", "read_url", "search"])
   assert.equal("maxLength" in tools.deep_search.input.properties.query, false)
   assert.match(tools.deep_search.input.properties.query.description, /8192/)
   assert.match(tools.deep_search.input.properties.query.description, /after trimming/)
@@ -4271,7 +4499,7 @@ test("Code Mode omits deep_search without a compatible endpoint", async () => {
 
 test("Code Mode search is already deep when searchApi is deep", async () => {
   const tools = await registerTools({ searchApi: "deep", apiKey: "k" })
-  assert.deepEqual(Object.keys(tools), ["search"])
+  assert.deepEqual(Object.keys(tools).sort(), ["image_search", "read_url", "search"])
   assert.equal(tools.deep_search, undefined)
   assert.match(tools.search.description, /^Deep thinking search/)
   assert.equal("maxLength" in tools.search.input.properties.query, false)
@@ -4295,4 +4523,1711 @@ test("Code Mode search is already deep when searchApi is deep", async () => {
   assert.equal(body.model, "deepseek-flash")
   assert.equal(result.output.answer, "deep search tool")
   assert.deepEqual(result.output.sources, [])
+})
+
+test("native ori_question and localization are validated and options win over env", () => {
+  assert.deepEqual(
+    buildNativeSearchBody("q", {
+      count: 3,
+      needContent: false,
+      oriQuestion: "original question",
+      localization: "203.0.113.5",
+    }),
+    {
+      query: "q",
+      count: 3,
+      need_content: false,
+      ori_question: "original question",
+      localization: "203.0.113.5",
+    },
+  )
+  assert.deepEqual(buildNativeSearchBody("q", { count: 3, needContent: true }), {
+    query: "q",
+    count: 3,
+    need_content: true,
+  })
+
+  assert.equal(resolveOriQuestion({}), undefined)
+  assert.equal(resolveLocalization({}), undefined)
+  assert.equal(resolveOriQuestion({ oriQuestion: "  hello  " }), "hello")
+  assert.equal(
+    resolveOriQuestion({ oriQuestion: "😀".repeat(MAX_ORI_QUESTION_LENGTH) }),
+    "😀".repeat(MAX_ORI_QUESTION_LENGTH),
+  )
+  assert.throws(
+    () => resolveOriQuestion({ oriQuestion: "😀".repeat(MAX_ORI_QUESTION_LENGTH + 1) }),
+    /at most 128/,
+  )
+  assert.throws(() => resolveOriQuestion({ oriQuestion: "x".repeat(129) }), /at most 128/)
+
+  assert.equal(resolveLocalization({ localization: "198.51.100.7" }), "198.51.100.7")
+  assert.equal(resolveLocalization({ localization: "2001:db8::1" }), "2001:db8::1")
+  for (const value of ["999.1.1.1", "example.com", "1.2.3", "2001:db8::zz", ""]) {
+    if (value === "") {
+      assert.equal(resolveLocalization({ localization: value }), undefined)
+    } else {
+      assert.throws(() => resolveLocalization({ localization: value }), /IPv4 or IPv6/)
+    }
+  }
+
+  process.env.WEBSEARCH_ORI_QUESTION = "env question"
+  process.env.WEBSEARCH_LOCALIZATION = "192.0.2.55"
+  assert.equal(resolveOriQuestion({}), "env question")
+  assert.equal(resolveLocalization({}), "192.0.2.55")
+  assert.equal(resolveOriQuestion({ oriQuestion: "option question" }), "option question")
+  assert.equal(resolveLocalization({ localization: "203.0.113.9" }), "203.0.113.9")
+  assert.equal(resolveOriQuestion({ oriQuestion: "   " }), "env question")
+  process.env.WEBSEARCH_ORI_QUESTION = "x".repeat(129)
+  assert.throws(() => resolveOriQuestion({}), /at most 128/)
+})
+
+test("native search sends ori_question and localization from options and env", async () => {
+  let body
+  globalThis.fetch = async (_url, init) => {
+    body = JSON.parse(init.body)
+    return { ok: true, status: 200, text: async () => "", json: async () => ({ results: [] }) }
+  }
+
+  const provider = await registerWith({
+    searchApi: "native",
+    apiKey: "k",
+    oriQuestion: "original question",
+    localization: "2001:db8::1",
+  })
+  await provider.execute({ query: "hi" }, {})
+  assert.deepEqual(body, {
+    query: "hi",
+    count: 10,
+    need_content: false,
+    ori_question: "original question",
+    localization: "2001:db8::1",
+  })
+
+  process.env.WEBSEARCH_ORI_QUESTION = "env question"
+  process.env.WEBSEARCH_LOCALIZATION = "203.0.113.9"
+  const fromEnv = await registerWith({ searchApi: "native", apiKey: "k" })
+  await fromEnv.execute({ query: "hi" }, {})
+  assert.equal(body.ori_question, "env question")
+  assert.equal(body.localization, "203.0.113.9")
+
+  const absent = await registerWith({ searchApi: "native", apiKey: "k" })
+  delete process.env.WEBSEARCH_ORI_QUESTION
+  delete process.env.WEBSEARCH_LOCALIZATION
+  await absent.execute({ query: "hi" }, {})
+  assert.equal("ori_question" in body, false)
+  assert.equal("localization" in body, false)
+})
+
+test("invalid native ori_question or localization rejects before fetch", async () => {
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    throw new Error("must not be called")
+  }
+
+  const badQuestion = await registerWith({
+    searchApi: "native",
+    apiKey: "k",
+    oriQuestion: "x".repeat(129),
+  })
+  await assert.rejects(() => badQuestion.execute({ query: "hi" }, {}), /oriQuestion/)
+
+  const badIp = await registerWith({
+    searchApi: "native",
+    apiKey: "k",
+    localization: "not-an-ip",
+  })
+  await assert.rejects(() => badIp.execute({ query: "hi" }, {}), /localization/)
+
+  process.env.WEBSEARCH_LOCALIZATION = "300.1.1.1"
+  const badEnv = await registerWith({ searchApi: "native", apiKey: "k" })
+  await assert.rejects(() => badEnv.execute({ query: "hi" }, {}), /localization/)
+  assert.equal(calls, 0)
+})
+
+test("mapNativeResults maps display metadata and RFC3339 dates", () => {
+  const published = Date.parse("2026-06-01T00:00:00+00:00")
+  assert.deepEqual(
+    mapNativeResults([
+      {
+        url: "https://a.example/x",
+        title: "A",
+        snippet: "S",
+        site_name: "Example News",
+        site_icon: "https://cdn.example/icon.png",
+        authority: 4,
+        rerank_score: 2.7,
+        date: "2026-06-01T00:00:00+00:00",
+      },
+    ]),
+    [
+      {
+        url: "https://a.example/x",
+        title: "A",
+        content: "S",
+        siteName: "Example News",
+        siteIcon: "https://cdn.example/icon.png",
+        authority: 4,
+        rerankScore: 2.7,
+        published,
+      },
+    ],
+  )
+
+  const [invalid] = mapNativeResults([
+    { url: "https://b.example/x", date: "not-a-date" },
+    { url: "https://c.example/x", date: 12345 },
+    { url: "https://d.example/x", date: null },
+  ])
+  assert.equal(invalid.url, "https://b.example/x")
+  assert.equal("published" in invalid, false)
+  assert.deepEqual(toResults("", [invalid])[0].time, {})
+  assert.deepEqual(
+    toResults("", [{ url: "https://e.example/x", published: Number.NaN }])[0].time,
+    {},
+  )
+})
+
+test("metadata authority and rerank scores are clamped to their ranges", () => {
+  assert.deepEqual(
+    mapNativeResults([
+      { url: "https://a", authority: 99, rerank_score: 9 },
+      { url: "https://b", authority: -5, rerank_score: -2 },
+      { url: "https://c", authority: "3", rerank_score: "2" },
+    ]),
+    [
+      { url: "https://a", content: "", authority: 4, rerankScore: 3 },
+      { url: "https://b", content: "", authority: -1, rerankScore: 0 },
+      { url: "https://c", content: "" },
+    ],
+  )
+  assert.deepEqual(toSourceObjects([{ url: "https://a", authority: 99 }]), [
+    { url: "https://a", title: "https://a", content: "", authority: 4 },
+  ])
+  assert.deepEqual(toSourceObjects([{ url: "https://b", authority: -5 }]), [
+    { url: "https://b", title: "https://b", content: "", authority: -1 },
+  ])
+})
+
+test("toResults exposes published time only when valid and on sources", () => {
+  const published = Date.parse("2026-06-01T00:00:00Z")
+  const results = toResults("answer", [
+    { url: "https://a", title: "A", published },
+    { url: "https://b", title: "B" },
+  ])
+  assert.equal(results.length, 3)
+  assert.deepEqual(results[0].time, {})
+  assert.deepEqual(results[1].time, { published })
+  assert.deepEqual(results[2].time, {})
+})
+
+test("extractAnswerAndSources maps web-search and fetch metadata", () => {
+  const published = Date.parse("2026-06-01T00:00:00+00:00")
+  const { sources } = extractAnswerAndSources({
+    content: [
+      {
+        type: "web_search_tool_result",
+        content: [
+          {
+            type: "web_search_result",
+            url: "https://a.example/x",
+            title: "A",
+            snippet: "S",
+            site_name: "Site A",
+            site_icon: "https://cdn.example/a.png",
+            page_age: "2026-06-01T00:00:00+00:00",
+            image_url: "https://img.example/a.png",
+          },
+        ],
+      },
+      {
+        type: "web_fetch_tool_result",
+        content: {
+          type: "web_fetch_result",
+          url: "https://b.example/y",
+          content: { type: "document", title: "B" },
+          published_at: "2026-05-01",
+        },
+      },
+    ],
+  })
+  assert.deepEqual(sources, [
+    {
+      url: "https://a.example/x",
+      title: "A",
+      content: "S",
+      siteName: "Site A",
+      siteIcon: "https://cdn.example/a.png",
+      published,
+      imageUrl: "https://img.example/a.png",
+    },
+    {
+      url: "https://b.example/y",
+      title: "B",
+      content: "",
+      published: Date.parse("2026-05-01"),
+    },
+  ])
+})
+
+test("dedupeSources merges optional metadata from duplicate URLs", () => {
+  assert.deepEqual(
+    dedupeSources([
+      { url: "https://a" },
+      {
+        url: "https://a",
+        siteName: "Site",
+        siteIcon: "https://icon",
+        authority: 2,
+        rerankScore: 1.5,
+        published: 123,
+        imageUrl: "https://img/a.png",
+      },
+    ]),
+    [
+      {
+        url: "https://a",
+        siteName: "Site",
+        siteIcon: "https://icon",
+        authority: 2,
+        rerankScore: 1.5,
+        published: 123,
+        imageUrl: "https://img/a.png",
+      },
+    ],
+  )
+})
+
+test("toSourceObjects exposes optional Code Mode metadata and drops internals", () => {
+  assert.deepEqual(
+    toSourceObjects([
+      {
+        url: "https://a",
+        title: "A",
+        content: "C",
+        siteName: "Site",
+        siteIcon: "https://icon",
+        authority: 3,
+        rerankScore: 2,
+        published: 123,
+        imageUrl: "https://img/a.png",
+      },
+      { url: "https://b", imageUrl: "javascript:alert(1)" },
+    ]),
+    [
+      {
+        url: "https://a",
+        title: "A",
+        content: "C",
+        siteName: "Site",
+        authority: 3,
+        published: 123,
+        imageUrl: "https://img/a.png",
+      },
+      { url: "https://b", title: "https://b", content: "" },
+    ],
+  )
+})
+
+test("Code Mode search returns native metadata", async () => {
+  const tools = await registerTools({ searchApi: "native", apiKey: "k" })
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    text: async () => "",
+    json: async () => ({
+      results: [
+        {
+          url: "https://a",
+          title: "A",
+          summary: "S",
+          site_name: "Site",
+          authority: 3,
+          rerank_score: 2.4,
+          date: "2026-06-01T00:00:00+00:00",
+        },
+      ],
+    }),
+  })
+  const result = await tools.search.execute({ query: "hi" }, {})
+  assert.deepEqual(result.output.sources, [
+    {
+      url: "https://a",
+      title: "A",
+      content: "S",
+      siteName: "Site",
+      authority: 3,
+      published: Date.parse("2026-06-01T00:00:00+00:00"),
+    },
+  ])
+})
+
+test("buildReadUrlRequestBody uses deepseek-flash and the URL-reading tool", () => {
+  const body = buildReadUrlRequestBody("https://example.com/a?b=1#c", "What is this?")
+  assert.equal(body.model, "deepseek-flash")
+  assert.equal(body.max_tokens, 32768)
+  assert.equal(body.system, READ_URL_SYSTEM_PROMPT)
+  assert.deepEqual(body.messages, [
+    { role: "user", content: "What is this?\n\nhttps://example.com/a?b=1#c" },
+  ])
+  assert.deepEqual(body.tools, [{ type: READ_URL_TOOL_TYPE, name: READ_URL_TOOL_TYPE }])
+  assert.deepEqual(body.tool_choice, { type: "auto" })
+  assert.deepEqual(body.thinking, { type: "disabled" })
+  assert.equal(READ_URL_TOOL_TYPE, "deepseek_read_url")
+  assert.match(READ_URL_SYSTEM_PROMPT, /deepseek_read_url/)
+})
+
+test("readUrlPage extracts the answer and read-link source", async () => {
+  const ctx = { websearch: { transform() {} } }
+  let seen
+  globalThis.fetch = async (url, init) => {
+    seen = { url, init }
+    return {
+      ok: true,
+      status: 200,
+      text: async () => "",
+      json: async () => ({
+        content: [
+          {
+            type: "server_tool_use",
+            name: "deepseek_read_url",
+            input: { action: "read_link", url: "https://www.rfc-editor.org/rfc/rfc2606.html" },
+            kind: "read_link",
+          },
+          {
+            type: "web_fetch_tool_result",
+            content: {
+              type: "web_fetch_result",
+              url: "https://www.rfc-editor.org/rfc/rfc2606.html",
+              content: { type: "document", title: "RFC 2606" },
+              published_at: "2026-01-01",
+            },
+            kind: "read_link",
+            signature: "encrypted-page",
+          },
+          { type: "text", text: "Section 2 is about reserved TLDs." },
+        ],
+      }),
+    }
+  }
+
+  const result = await readUrlPage(
+    ctx,
+    { apiKey: "k" },
+    "https://www.rfc-editor.org/rfc/rfc2606.html",
+    "What is section 2 about?",
+  )
+  assert.equal(seen.url, API_URL)
+  assert.equal(seen.init.headers["x-api-key"], "k")
+  assert.equal(seen.init.headers["anthropic-version"], ANTHROPIC_VERSION)
+  const body = JSON.parse(seen.init.body)
+  assert.equal(
+    body.messages[0].content,
+    "What is section 2 about?\n\nhttps://www.rfc-editor.org/rfc/rfc2606.html",
+  )
+  assert.deepEqual(result, {
+    answer: "Section 2 is about reserved TLDs.",
+    sources: [
+      {
+        url: "https://www.rfc-editor.org/rfc/rfc2606.html",
+        title: "RFC 2606",
+        content: "",
+        published: Date.parse("2026-01-01"),
+      },
+    ],
+  })
+})
+
+test("readUrlPage defaults the question and uses the deep key", async () => {
+  const ctx = { websearch: { transform() {} } }
+  let body
+  let headers
+  globalThis.fetch = async (_url, init) => {
+    body = JSON.parse(init.body)
+    headers = init.headers
+    return {
+      ok: true,
+      status: 200,
+      text: async () => "",
+      json: async () => ({ content: [{ type: "text", text: "Summary." }] }),
+    }
+  }
+
+  await readUrlPage(
+    ctx,
+    { apiKey: "normal-key", deepApiKey: "deep-key" },
+    "https://example.com",
+    "",
+  )
+  assert.equal(body.messages[0].content, `${READ_URL_DEFAULT_QUESTION}\n\nhttps://example.com`)
+  assert.equal(body.model, "deepseek-flash")
+  assert.equal(headers["x-api-key"], "deep-key")
+})
+
+test("readUrlPage validates URLs and the question length before fetch", async () => {
+  const ctx = { websearch: { transform() {} } }
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    throw new Error("must not be called")
+  }
+
+  for (const url of [
+    "ftp://example.com/x",
+    "file:///etc/passwd",
+    "data:text/html;base64,AAAA",
+    "relative/path",
+    "https://user:pass@example.com/x",
+    "https://example.com/a b",
+    "https://example.com/a\nb",
+    "https:///example.com/x",
+    "https://\\example.com/x",
+    `https://example.com/${"a".repeat(MAX_RESOURCE_URL_LENGTH)}`,
+  ]) {
+    await assert.rejects(
+      () => readUrlPage(ctx, { apiKey: "k" }, url, "q"),
+      /Invalid url|at most 8192|whitespace/,
+    )
+  }
+  await assert.rejects(
+    () => readUrlPage(ctx, { apiKey: "k" }, "https://example.com", "😀".repeat(8193)),
+    /at most 8192/,
+  )
+  assert.equal(calls, 0)
+})
+
+test("read_url and image_search reject local, private, and multicast literals", async () => {
+  const ctx = { websearch: { transform() {} } }
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    throw new Error("must not be called")
+  }
+  const blocked = [
+    "http://127.0.0.1/x",
+    "http://127.1.2.3/x",
+    "http://10.0.0.1/x",
+    "http://172.16.0.1/x",
+    "http://192.168.1.1/x",
+    "http://169.254.169.254/latest/meta-data",
+    "http://0.0.0.0/x",
+    "http://224.0.0.1/x",
+    "http://100.64.0.1/x",
+    "http://198.18.0.1/x",
+    "http://240.0.0.1/x",
+    "http://255.255.255.255/x",
+    "http://192.0.0.1/x",
+    "http://192.0.2.1/x",
+    "http://198.51.100.1/x",
+    "http://203.0.113.1/x",
+    "http://2130706433/x",
+    "http://0x7f000001/x",
+    "http://0177.0.0.1/x",
+    "http://localhost/x",
+    "http://foo.localhost/x",
+    "http://ip6-localhost/x",
+    "http://ip6-loopback/x",
+    "http://ip6-localnet/x",
+    "http://ip6-allnodes/x",
+    "http://ip6-allrouters/x",
+    "http://localhost.localdomain/x",
+    "http://localhost4/x",
+    "http://localhost6/x",
+    "http://localhost4.localdomain/x",
+    "http://localhost6.localdomain/x",
+    "http://localhost4.localdomain4/x",
+    "http://localhost6.localdomain6/x",
+    "http://metadata.google.internal/x",
+    "http://metadata/x",
+    "http://instance-data/x",
+    "http://instance-data.ec2.internal/x",
+    "http://metadata.azure.internal/x",
+    "http://metadata.tencentyun.com/x",
+    "http://metadata.aliyun.com/x",
+    "http://metadata.oraclecloud.com/x",
+    "http://[::1]/x",
+    "http://[::]/x",
+    "http://[fc00::1]/x",
+    "http://[fe80::1]/x",
+    "http://[ff02::1]/x",
+    "http://[2002::1]/x",
+    "http://[64:ff9b::1]/x",
+    "http://[64:ff9b:1::1]/x",
+    "http://[2001:db8::1]/x",
+    "http://[::127.0.0.1]/x",
+    "http://[::7f00:1]/x",
+    "http://[::ffff:127.0.0.1]/x",
+    "http://[::ffff:7f00:1]/x",
+    "http://[::ffff:192.168.1.1]/x",
+    "http://[::ffff:c0a8:101]/x",
+    "http://[::ffff:0:127.0.0.1]/x",
+    "http://[::ffff:0:7f00:1]/x",
+  ]
+  for (const url of blocked) {
+    await assert.rejects(() => readUrlPage(ctx, { apiKey: "k" }, url, "q"), /loopback, private/)
+    await assert.rejects(() => imageSearch(ctx, { apiKey: "k" }, url, "q"), /loopback, private/)
+  }
+  assert.equal(calls, 0)
+
+  assert.equal(parseImageUrl("https://8.8.8.8/i.png"), "https://8.8.8.8/i.png")
+  assert.equal(
+    parseImageUrl("https://[2001:4860:4860::8888]/i.png"),
+    "https://[2001:4860:4860::8888]/i.png",
+  )
+})
+
+test("read_url requires a DeepSeek-compatible endpoint and is registered independently", async () => {
+  const ctx = { websearch: { transform() {} } }
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    throw new Error("must not be called")
+  }
+
+  await assert.rejects(
+    () =>
+      readUrlPage(
+        ctx,
+        { provider: "anthropic", apiKey: "k", model: "claude-test" },
+        "https://example.com",
+        "q",
+      ),
+    /requires a DeepSeek-compatible/,
+  )
+  assert.equal(calls, 0)
+
+  const noEndpoint = await registerTools({
+    provider: "anthropic",
+    apiKey: "k",
+    model: "claude-test",
+  })
+  assert.equal(noEndpoint.read_url, undefined)
+  assert.equal(noEndpoint.image_search, undefined)
+
+  const withDeep = await registerTools({
+    provider: "anthropic",
+    apiKey: "k",
+    model: "claude-test",
+    deepBaseUrl: "https://deep.example/v1/messages",
+  })
+  assert.ok(withDeep.read_url)
+  assert.ok(withDeep.image_search)
+
+  const responses = await registerTools({ searchApi: "responses", apiKey: "k" })
+  assert.ok(responses.read_url)
+  assert.ok(responses.image_search)
+})
+
+test("readUrlPage surfaces a page read error", async () => {
+  const ctx = { websearch: { transform() {} } }
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    text: async () => "",
+    json: async () => ({
+      content: [
+        {
+          type: "web_fetch_tool_result",
+          content: { type: "web_fetch_tool_result_error", error_code: "url_not_accessible" },
+        },
+      ],
+    }),
+  })
+  await assert.rejects(
+    () => readUrlPage(ctx, { apiKey: "k" }, "https://example.com", "q"),
+    /url_not_accessible/,
+  )
+})
+
+test("readUrlPage honours pre-abort and mid-flight abort", async () => {
+  const ctx = { websearch: { transform() {} } }
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    throw new Error("must not be called")
+  }
+  const pre = new AbortController()
+  pre.abort(new Error("read-pre-abort"))
+  await assert.rejects(
+    () => readUrlPage(ctx, { apiKey: "k" }, "https://example.com", "q", pre.signal),
+    /read-pre-abort/,
+  )
+  assert.equal(calls, 0)
+
+  const mid = new AbortController()
+  globalThis.fetch = () => new Promise(() => {})
+  const call = readUrlPage(ctx, { apiKey: "k" }, "https://example.com", "q", mid.signal)
+  setTimeout(() => mid.abort(new Error("read-mid-abort")), 10)
+  await assert.rejects(() => call, /read-mid-abort/)
+})
+
+test("Code Mode read_url returns structured output and validates its input", async () => {
+  const tools = await registerTools({ searchApi: "native", apiKey: "k" })
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    text: async () => "",
+    json: async () => ({
+      content: [
+        {
+          type: "web_fetch_tool_result",
+          content: {
+            type: "web_fetch_result",
+            url: "https://example.com",
+            content: { type: "document", title: "Example Domain" },
+          },
+          kind: "read_link",
+        },
+        { type: "text", text: "This is the example domain." },
+      ],
+    }),
+  })
+
+  const result = await tools.read_url.execute({ url: "https://example.com" }, {})
+  assert.equal(result.output.answer, "This is the example domain.")
+  assert.deepEqual(result.output.sources, [
+    { url: "https://example.com", title: "Example Domain", content: "" },
+  ])
+  assert.match(result.content, /This is the example domain\./)
+  assert.match(result.content, /Sources:/)
+
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    throw new Error("must not be called")
+  }
+  await assert.rejects(() => tools.read_url.execute({}, {}), /Invalid url/)
+  await assert.rejects(() => tools.read_url.execute({ url: 5 }, {}), /Invalid url/)
+  assert.equal(calls, 0)
+})
+
+test("buildImageSearchRequestBody uses URL and base64 image sources", () => {
+  const external = buildImageSearchRequestBody("https://img.example/a.png", "What is this?")
+  assert.equal(external.model, "deepseek-flash")
+  assert.equal(external.max_tokens, 32768)
+  assert.deepEqual(external.messages, [
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "What is this?" },
+        { type: "image", source: { type: "url", url: "https://img.example/a.png" } },
+      ],
+    },
+  ])
+  assert.deepEqual(external.tools, [{ type: "deepseek_web_search", name: "deepseek_web_search" }])
+  assert.deepEqual(external.tool_choice, { type: "auto" })
+  assert.deepEqual(external.thinking, { type: "disabled" })
+
+  const inline = buildImageSearchRequestBody("data:image/png;base64,AAAA", "q")
+  assert.deepEqual(inline.messages[0].content[1], {
+    type: "image",
+    source: { type: "base64", media_type: "image/png", data: "AAAA" },
+  })
+})
+
+test("parseImageUrl accepts http(s) and base64 images and rejects other inputs", () => {
+  assert.equal(parseImageUrl("https://img.example/a.png?x=1"), "https://img.example/a.png?x=1")
+  assert.equal(parseImageUrl("data:image/jpeg;base64,AAAA"), "data:image/jpeg;base64,AAAA")
+  assert.equal(parseImageUrl("data:image/jpeg;base64,AAA="), "data:image/jpeg;base64,AAA=")
+  assert.equal(parseImageUrl("data:image/jpeg;base64,AA=="), "data:image/jpeg;base64,AA==")
+  for (const value of [
+    "",
+    "file:///etc/passwd",
+    "C:\\images\\a.png",
+    "relative/image.png",
+    "data:text/html;base64,AAAA",
+    "data:image/svg+xml;base64,AAAA",
+    "data:image/jpeg;base64,",
+    "data:image/jpeg;base64,AA AA",
+    "data:image/jpeg;base64,!!!!",
+    "data:image/jpeg;base64,AAA",
+    "data:image/jpeg;base64,AA=A",
+    "data:image/jpeg;base64,AA-_",
+    "https://user:pass@img.example/a.png",
+    "https://img.example/a b.png",
+    "https:///img.example/a.png",
+    "https://\\img.example/a.png",
+    `https://img.example/${"a".repeat(MAX_RESOURCE_URL_LENGTH)}`,
+  ]) {
+    assert.throws(() => parseImageUrl(value), /Invalid imageUrl/)
+  }
+  const maxPayload = MAX_IMAGE_DATA_URL_LENGTH - 22 - 2
+  assert.equal(
+    parseImageUrl(`data:image/png;base64,${"A".repeat(maxPayload)}`).length,
+    MAX_IMAGE_DATA_URL_LENGTH - 2,
+  )
+  assert.throws(
+    () => parseImageUrl(`data:image/png;base64,${"A".repeat(MAX_IMAGE_DATA_URL_LENGTH)}`),
+    /at most 33554432 characters/,
+  )
+})
+
+test("imageSearch maps image results, metadata, and the deep key", async () => {
+  const ctx = { websearch: { transform() {} } }
+  let seen
+  globalThis.fetch = async (url, init) => {
+    seen = { url, init }
+    return {
+      ok: true,
+      status: 200,
+      text: async () => "",
+      json: async () => ({
+        content: [
+          {
+            type: "web_search_tool_result",
+            content: [
+              {
+                type: "web_search_result",
+                url: "https://a.example/x",
+                title: "A",
+                snippet: "S",
+                site_name: "Site A",
+                site_icon: "https://cdn.example/a.png",
+                page_age: "2026-06-01T00:00:00+00:00",
+                image_url: "https://img.example/a.png",
+              },
+            ],
+          },
+          { type: "text", text: "The image matches A." },
+        ],
+      }),
+    }
+  }
+
+  const result = await imageSearch(
+    ctx,
+    { apiKey: "normal-key", deepApiKey: "deep-key" },
+    "https://img.example/query.png",
+    "Find this image",
+  )
+  assert.equal(seen.url, API_URL)
+  assert.equal(seen.init.headers["x-api-key"], "deep-key")
+  const body = JSON.parse(seen.init.body)
+  assert.equal(body.model, "deepseek-flash")
+  assert.deepEqual(body.messages[0].content[0], { type: "text", text: "Find this image" })
+  assert.deepEqual(body.tools, [{ type: "deepseek_web_search", name: "deepseek_web_search" }])
+  assert.deepEqual(result, {
+    answer: "The image matches A.",
+    sources: [
+      {
+        url: "https://a.example/x",
+        title: "A",
+        content: "S",
+        siteName: "Site A",
+        siteIcon: "https://cdn.example/a.png",
+        published: Date.parse("2026-06-01T00:00:00+00:00"),
+        imageUrl: "https://img.example/a.png",
+      },
+    ],
+  })
+})
+
+test("imageSearch uses the default query and accepts a base64 image", async () => {
+  const ctx = { websearch: { transform() {} } }
+  let body
+  globalThis.fetch = async (_url, init) => {
+    body = JSON.parse(init.body)
+    return {
+      ok: true,
+      status: 200,
+      text: async () => "",
+      json: async () => ({ content: [{ type: "text", text: "Red." }] }),
+    }
+  }
+  const result = await imageSearch(ctx, { apiKey: "k" }, "data:image/png;base64,AAAA", "")
+  assert.equal(result.answer, "Red.")
+  assert.equal(body.messages[0].content[0].text, IMAGE_SEARCH_DEFAULT_QUERY)
+  assert.deepEqual(body.messages[0].content[1], {
+    type: "image",
+    source: { type: "base64", media_type: "image/png", data: "AAAA" },
+  })
+})
+
+test("imageSearch validates input, gating, and abort", async () => {
+  const ctx = { websearch: { transform() {} } }
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    throw new Error("must not be called")
+  }
+  await assert.rejects(
+    () => imageSearch(ctx, { apiKey: "k" }, "file:///x.png", "q"),
+    /Invalid imageUrl/,
+  )
+  await assert.rejects(
+    () => imageSearch(ctx, { apiKey: "k" }, "https://img.example/a.png", "😀".repeat(8193)),
+    /at most 8192/,
+  )
+  await assert.rejects(
+    () =>
+      imageSearch(
+        ctx,
+        { provider: "anthropic", apiKey: "k", model: "claude-test" },
+        "https://img.example/a.png",
+        "q",
+      ),
+    /requires a DeepSeek-compatible/,
+  )
+  assert.equal(calls, 0)
+
+  const pre = new AbortController()
+  pre.abort(new Error("image-pre-abort"))
+  await assert.rejects(
+    () => imageSearch(ctx, { apiKey: "k" }, "https://img.example/a.png", "q", pre.signal),
+    /image-pre-abort/,
+  )
+  assert.equal(calls, 0)
+
+  const mid = new AbortController()
+  globalThis.fetch = () => new Promise(() => {})
+  const call = imageSearch(ctx, { apiKey: "k" }, "https://img.example/a.png", "q", mid.signal)
+  setTimeout(() => mid.abort(new Error("image-mid-abort")), 10)
+  await assert.rejects(() => call, /image-mid-abort/)
+})
+
+test("Code Mode image_search returns imageUrl in structured output", async () => {
+  const tools = await registerTools({ searchApi: "native", apiKey: "k" })
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    text: async () => "",
+    json: async () => ({
+      content: [
+        {
+          type: "web_search_tool_result",
+          content: [
+            {
+              type: "web_search_result",
+              url: "https://a.example/x",
+              title: "A",
+              snippet: "S",
+              image_url: "https://img.example/a.png",
+            },
+          ],
+        },
+        { type: "text", text: "Found it." },
+      ],
+    }),
+  })
+
+  const result = await tools.image_search.execute({ imageUrl: "https://img.example/query.png" }, {})
+  assert.equal(result.output.answer, "Found it.")
+  assert.deepEqual(result.output.sources, [
+    {
+      url: "https://a.example/x",
+      title: "A",
+      content: "S",
+      imageUrl: "https://img.example/a.png",
+    },
+  ])
+  assert.match(result.content, /Sources:/)
+})
+
+test("resolveResponsesModel and resolveResponsesEndpoint apply precedence and gating", () => {
+  assert.equal(DEFAULT_RESPONSES_MODEL, "deepseek-v4-pro")
+  assert.equal(RESPONSES_URL, "https://api.deepseek.com/responses")
+  assert.equal(RESPONSES_MAX_OUTPUT_TOKENS, 32768)
+  assert.equal(resolveResponsesModel({}), "deepseek-v4-pro")
+  process.env.WEBSEARCH_RESPONSES_MODEL = "env-responses-model"
+  assert.equal(resolveResponsesModel({}), "env-responses-model")
+  assert.equal(
+    resolveResponsesModel({ responsesModel: "option-responses-model" }),
+    "option-responses-model",
+  )
+  delete process.env.WEBSEARCH_RESPONSES_MODEL
+
+  assert.equal(resolveResponsesEndpoint({}), RESPONSES_URL)
+  assert.equal(
+    resolveResponsesEndpoint({ responsesBaseUrl: "https:responses.example/v1/responses/" }),
+    "https://responses.example/v1/responses",
+  )
+  assert.equal(
+    resolveResponsesEndpoint({ responsesBaseUrl: "https://responses.example/responses//" }),
+    "https://responses.example/responses",
+  )
+  process.env.WEBSEARCH_RESPONSES_BASE_URL = "https://env.example/responses"
+  assert.equal(resolveResponsesEndpoint({}), "https://env.example/responses")
+  delete process.env.WEBSEARCH_RESPONSES_BASE_URL
+
+  for (const value of [
+    "https://responses.example",
+    "https://responses.example/",
+    "https://responses.example/v1",
+    "https://responses.example/responses/extra",
+  ]) {
+    assert.throws(
+      () => resolveResponsesEndpoint({ responsesBaseUrl: value }),
+      /ending in \/responses/,
+    )
+  }
+
+  assert.throws(
+    () => resolveResponsesEndpoint({ provider: "anthropic" }),
+    /requires the deepseek provider or the responsesBaseUrl/,
+  )
+  assert.throws(
+    () =>
+      resolveResponsesEndpoint({
+        provider: "deepseek",
+        responsesBaseUrl: "https://api.anthropic.com/v1/responses",
+      }),
+    /cannot use api\.anthropic\.com/,
+  )
+  assert.throws(
+    () => resolveResponsesEndpoint({ responsesBaseUrl: "ftp://x/responses" }),
+    /Invalid responsesBaseUrl/,
+  )
+  assert.throws(
+    () => resolveResponsesEndpoint({ responsesBaseUrl: "https://x/responses?q=1" }),
+    /query and fragment/,
+  )
+
+  assert.equal(supportsResponses({}), true)
+  assert.equal(supportsResponses({ provider: "anthropic" }), false)
+  assert.equal(
+    supportsResponses({ provider: "anthropic", responsesBaseUrl: "https://x/responses" }),
+    true,
+  )
+})
+
+test("buildResponsesRequestBody sends the v4-pro web_search request", () => {
+  assert.deepEqual(buildResponsesRequestBody("query", { model: "deepseek-v4-pro" }), {
+    model: "deepseek-v4-pro",
+    max_output_tokens: 32768,
+    input: "query",
+    tools: [{ type: "web_search" }],
+    reasoning: { effort: "none" },
+  })
+  assert.equal(
+    buildResponsesRequestBody("q", { model: "m", maxOutputTokens: 1234 }).max_output_tokens,
+    1234,
+  )
+})
+
+test("extractResponsesAnswerAndSources reads sources, open pages, and annotations", () => {
+  const published = Date.parse("2026-06-01T00:00:00+00:00")
+  const result = extractResponsesAnswerAndSources({
+    status: "completed",
+    output: [
+      {
+        type: "web_search_call",
+        status: "completed",
+        action: {
+          type: "search",
+          sources: [
+            {
+              type: "url",
+              url: "https://a.example/x",
+              title: "A",
+              snippet: "S",
+              site_name: "Site A",
+              site_icon: "https://cdn.example/a.png",
+              published_at: "2026-06-01T00:00:00+00:00",
+            },
+          ],
+        },
+      },
+      {
+        type: "web_search_call",
+        status: "completed",
+        action: {
+          type: "open_page",
+          url: "https://b.example/y#ws_call_id=call_1",
+          page: {
+            url: "https://b.example/y#ws_call_id=call_1",
+            title: "B",
+            published_at: "2026-05-01",
+          },
+        },
+      },
+      {
+        type: "message",
+        phase: "commentary",
+        content: [{ type: "output_text", text: "Let me search." }],
+      },
+      {
+        type: "message",
+        phase: "final_answer",
+        content: [
+          {
+            type: "output_text",
+            text: "The answer.",
+            annotations: [
+              { type: "url_citation", url: "https://c.example/z", title: "C" },
+              {
+                type: "url_citation",
+                url_citation: { url: "https://d.example/w", title: "D" },
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  })
+  assert.equal(result.answer, "The answer.")
+  assert.deepEqual(result.sources, [
+    {
+      url: "https://a.example/x",
+      title: "A",
+      content: "S",
+      siteName: "Site A",
+      siteIcon: "https://cdn.example/a.png",
+      published,
+    },
+    { url: "https://b.example/y", title: "B", published: Date.parse("2026-05-01") },
+    { url: "https://c.example/z", title: "C" },
+    { url: "https://d.example/w", title: "D" },
+  ])
+})
+
+test("extractResponsesAnswerAndSources falls back to links in the answer", () => {
+  const result = extractResponsesAnswerAndSources({
+    status: "completed",
+    output: [
+      {
+        type: "message",
+        phase: "final_answer",
+        content: [
+          {
+            type: "output_text",
+            text: "See [Official site](https://python.org/), https://docs.python.org/3/., and **https://www.python.org/**.",
+            annotations: [],
+          },
+        ],
+      },
+    ],
+  })
+  assert.equal(
+    result.answer,
+    "See [Official site](https://python.org/), https://docs.python.org/3/., and **https://www.python.org/**.",
+  )
+  assert.deepEqual(result.sources, [
+    { url: "https://python.org/", title: "Official site" },
+    { url: "https://docs.python.org/3/" },
+    { url: "https://www.python.org/" },
+  ])
+})
+
+test("fallback links keep balanced parentheses, underscores, and uppercase schemes", () => {
+  const text =
+    "See [Python](https://en.wikipedia.org/wiki/Python_(programming_language)) and " +
+    "https://example.com/foo_ plus https://example.com/tilde~ and HTTP://Example.COM/Path_(x)."
+  const result = extractResponsesAnswerAndSources({
+    status: "completed",
+    output: [
+      {
+        type: "message",
+        phase: "final_answer",
+        content: [{ type: "output_text", text, annotations: [] }],
+      },
+    ],
+  })
+  assert.deepEqual(result.sources, [
+    {
+      url: "https://en.wikipedia.org/wiki/Python_(programming_language)",
+      title: "Python",
+    },
+    { url: "https://example.com/foo_" },
+    { url: "https://example.com/tilde~" },
+    { url: "http://example.com/Path_(x)" },
+  ])
+
+  const rows = toResults(result.answer, result.sources)
+  assert.equal(rows[0].url, "https://en.wikipedia.org/wiki/Python_(programming_language)")
+})
+
+test("fallback links trim only sentence punctuation and unbalanced closers", () => {
+  const result = extractResponsesAnswerAndSources({
+    status: "completed",
+    output: [
+      {
+        type: "message",
+        phase: "final_answer",
+        content: [
+          {
+            type: "output_text",
+            text:
+              "Visit (https://example.com/a). Also https://example.com/b_(c)). " +
+              "And https://example.com/d]. Finally https://example.com/e}.",
+            annotations: [],
+          },
+        ],
+      },
+    ],
+  })
+  assert.deepEqual(result.sources, [
+    { url: "https://example.com/a" },
+    { url: "https://example.com/b_(c)" },
+    { url: "https://example.com/d" },
+    { url: "https://example.com/e" },
+  ])
+})
+
+test("fallback extraction stays linear for pathological input", () => {
+  const started = performance.now()
+  const closers = extractResponsesAnswerAndSources({
+    status: "completed",
+    output: [
+      {
+        type: "message",
+        phase: "final_answer",
+        content: [
+          {
+            type: "output_text",
+            text: `https://example.com/${")".repeat(32_000)}`,
+            annotations: [],
+          },
+        ],
+      },
+    ],
+  })
+  assert.deepEqual(closers.sources, [])
+
+  const openers = extractResponsesAnswerAndSources({
+    status: "completed",
+    output: [
+      {
+        type: "message",
+        phase: "final_answer",
+        content: [
+          {
+            type: "output_text",
+            text: "[x](".repeat(32_000),
+            annotations: [],
+          },
+        ],
+      },
+    ],
+  })
+  assert.deepEqual(openers.sources, [])
+
+  const millionClosers = extractResponsesAnswerAndSources({
+    status: "completed",
+    output: [
+      {
+        type: "message",
+        phase: "final_answer",
+        content: [
+          {
+            type: "output_text",
+            text: `https://example.com/${")".repeat(1_000_000)}`,
+            annotations: [],
+          },
+        ],
+      },
+    ],
+  })
+  assert.deepEqual(millionClosers.sources, [])
+
+  const eightMiB = extractResponsesAnswerAndSources({
+    status: "completed",
+    output: [
+      {
+        type: "message",
+        phase: "final_answer",
+        content: [
+          {
+            type: "output_text",
+            text: `https://example.com/${")".repeat(8 * 1024 * 1024)}`,
+            annotations: [],
+          },
+        ],
+      },
+    ],
+  })
+  assert.deepEqual(eightMiB.sources, [])
+
+  const elapsed = performance.now() - started
+  assert.ok(elapsed < 200, `fallback extraction took ${elapsed}ms`)
+})
+
+test("fallback strips Unicode punctuation and rejects unsafe inferred URLs", () => {
+  const result = extractResponsesAnswerAndSources({
+    status: "completed",
+    output: [
+      {
+        type: "message",
+        phase: "final_answer",
+        content: [
+          {
+            type: "output_text",
+            text:
+              "Bad https:///example.com/a, https://\\example.com/b, http://127.0.0.1/c; " +
+              "good https://example.com/foo。 https://example.com/bar） " +
+              "[x](<https://example.com/a b>)",
+            annotations: [],
+          },
+        ],
+      },
+    ],
+  })
+  assert.deepEqual(result.sources, [
+    { url: "https://example.com/a%20b", title: "x" },
+    { url: "https://example.com/foo" },
+    { url: "https://example.com/bar" },
+  ])
+})
+
+test("fallback links ignore prose that is not a URL", () => {
+  const result = extractResponsesAnswerAndSources({
+    status: "completed",
+    output: [
+      {
+        type: "message",
+        phase: "final_answer",
+        content: [
+          {
+            type: "output_text",
+            text: "This is prose, not a link: [see here](not a url).",
+            annotations: [],
+          },
+        ],
+      },
+    ],
+  })
+  assert.equal(result.answer, "This is prose, not a link: [see here](not a url).")
+  assert.deepEqual(result.sources, [])
+})
+
+test("fallback sources are capped at 10", () => {
+  const links = Array.from({ length: 15 }, (_, index) => `https://example.com/${index}`)
+  const result = extractResponsesAnswerAndSources({
+    status: "completed",
+    output: [
+      {
+        type: "message",
+        phase: "final_answer",
+        content: [{ type: "output_text", text: links.join(" "), annotations: [] }],
+      },
+    ],
+  })
+  assert.equal(result.sources.length, 10)
+  assert.equal(result.sources[0].url, "https://example.com/0")
+  assert.equal(result.sources[9].url, "https://example.com/9")
+})
+
+test("fallback sources are skipped when structured sources exist", () => {
+  const result = extractResponsesAnswerAndSources({
+    status: "completed",
+    output: [
+      {
+        type: "web_search_call",
+        status: "completed",
+        action: {
+          type: "search",
+          sources: [{ type: "url", url: "https://structured.example/x", title: "S" }],
+        },
+      },
+      {
+        type: "message",
+        phase: "final_answer",
+        content: [
+          {
+            type: "output_text",
+            text: "The answer also mentions https://prose.example/y.",
+            annotations: [],
+          },
+        ],
+      },
+    ],
+  })
+  assert.deepEqual(result.sources, [{ url: "https://structured.example/x", title: "S" }])
+})
+
+test("output_text-only responses run fallback link extraction", () => {
+  const result = extractResponsesAnswerAndSources({
+    status: "completed",
+    output_text: "See [A](https://example.com/a) and https://example.com/b_.",
+  })
+  assert.equal(result.answer, "See [A](https://example.com/a) and https://example.com/b_.")
+  assert.deepEqual(result.sources, [
+    { url: "https://example.com/a", title: "A" },
+    { url: "https://example.com/b_" },
+  ])
+  assert.equal(toResults(result.answer, result.sources)[0].url, "https://example.com/a")
+})
+
+test("incomplete responses throw with the incomplete reason", () => {
+  assert.throws(
+    () =>
+      extractResponsesAnswerAndSources({
+        status: "incomplete",
+        incomplete_details: { reason: "max_output_tokens" },
+        output: [
+          {
+            type: "message",
+            phase: "final_answer",
+            content: [{ type: "output_text", text: "Partial answer", annotations: [] }],
+          },
+        ],
+      }),
+    /response incomplete \(max_output_tokens\)/,
+  )
+  assert.throws(
+    () => extractResponsesAnswerAndSources({ status: "incomplete", output: [] }),
+    /response incomplete \(incomplete\)/,
+  )
+})
+
+test("only final_answer or an absent phase contributes answer text", () => {
+  const result = extractResponsesAnswerAndSources({
+    status: "completed",
+    output: [
+      {
+        type: "message",
+        phase: "commentary",
+        content: [{ type: "output_text", text: "Working...", annotations: [] }],
+      },
+      {
+        type: "message",
+        phase: "analysis",
+        content: [{ type: "output_text", text: "Thinking...", annotations: [] }],
+      },
+      {
+        type: "message",
+        phase: "final_answer",
+        content: [{ type: "output_text", text: "Final answer.", annotations: [] }],
+      },
+      {
+        type: "message",
+        content: [{ type: "output_text", text: " No phase." }],
+      },
+    ],
+  })
+  assert.equal(result.answer, "Final answer.\n\n No phase.")
+
+  const commentaryOnly = extractResponsesAnswerAndSources({
+    status: "completed",
+    output: [
+      {
+        type: "message",
+        phase: "commentary",
+        content: [{ type: "output_text", text: "Only commentary.", annotations: [] }],
+      },
+    ],
+  })
+  assert.equal(commentaryOnly.answer, "")
+  assert.deepEqual(commentaryOnly.sources, [])
+})
+
+test("extractResponsesAnswerAndSources surfaces failed and invalid responses", () => {
+  assert.throws(
+    () =>
+      extractResponsesAnswerAndSources({
+        status: "failed",
+        error: { code: "server_error", message: "generation failed" },
+      }),
+    /Web search API error: generation failed/,
+  )
+  assert.throws(() => extractResponsesAnswerAndSources({ status: "completed" }), /invalid response/)
+  assert.throws(
+    () => extractResponsesAnswerAndSources({ error: { message: "bad endpoint" } }),
+    /bad endpoint/,
+  )
+  assert.throws(
+    () => extractResponsesAnswerAndSources({ status: "completed", output: null }),
+    /invalid response/,
+  )
+  assert.deepEqual(extractResponsesAnswerAndSources({ status: "completed", output: [] }), {
+    answer: "",
+    sources: [],
+  })
+  assert.throws(
+    () =>
+      extractResponsesAnswerAndSources({
+        status: "completed",
+        output: [
+          {
+            type: "web_search_call",
+            status: "failed",
+            error: { code: "unavailable" },
+            action: { type: "search", sources: [] },
+          },
+        ],
+      }),
+    /unavailable/,
+  )
+})
+
+test("setup registers the responses backend without an OpenCode model lookup", async () => {
+  let captured
+  let modelCalls = 0
+  await plugin.setup({
+    options: { searchApi: "responses", apiKey: "k" },
+    model: {
+      async default() {
+        modelCalls++
+        throw new Error("must not be called")
+      },
+    },
+    websearch: {
+      async transform(callback) {
+        callback({
+          add(provider) {
+            captured = provider
+          },
+          default: { set() {} },
+        })
+      },
+    },
+  })
+  assert.equal(modelCalls, 0)
+  assert.ok(captured)
+})
+
+test("responses backend sends the body, Bearer auth, and maps answer plus sources", async () => {
+  const provider = await registerWith({ searchApi: "responses", apiKey: "responses-key" })
+  let seen
+  globalThis.fetch = async (url, init) => {
+    seen = { url, init }
+    return {
+      ok: true,
+      status: 200,
+      text: async () => "",
+      json: async () => ({
+        status: "completed",
+        output: [
+          {
+            type: "web_search_call",
+            status: "completed",
+            action: {
+              type: "search",
+              sources: [
+                {
+                  type: "url",
+                  url: "https://a.example/x",
+                  title: "A",
+                  snippet: "S",
+                  site_name: "Site",
+                  published_at: "2026-06-01T00:00:00+00:00",
+                },
+              ],
+            },
+          },
+          {
+            type: "message",
+            phase: "final_answer",
+            content: [
+              {
+                type: "output_text",
+                text: "The answer.",
+                annotations: [{ type: "url_citation", url: "https://b.example/y", title: "B" }],
+              },
+            ],
+          },
+        ],
+      }),
+    }
+  }
+
+  const results = await provider.execute({ query: "  hi  " }, {})
+  assert.equal(seen.url, RESPONSES_URL)
+  assert.equal(seen.init.headers.authorization, "Bearer responses-key")
+  assert.equal(seen.init.headers["x-api-key"], undefined)
+  assert.equal(seen.init.headers["anthropic-version"], undefined)
+  assert.deepEqual(JSON.parse(seen.init.body), {
+    model: "deepseek-v4-pro",
+    max_output_tokens: 32768,
+    input: "hi",
+    tools: [{ type: "web_search" }],
+    reasoning: { effort: "none" },
+  })
+  assert.equal(results.length, 3)
+  assert.equal(results[0].content, "The answer.")
+  assert.equal(results[0].url, "https://a.example/x")
+  assert.deepEqual(results[1].time, { published: Date.parse("2026-06-01T00:00:00+00:00") })
+  assert.equal(results[1].title, "A")
+  assert.equal(results[2].url, "https://b.example/y")
+})
+
+test("responses backend honours env model and base URL overrides", async () => {
+  process.env.WEBSEARCH_RESPONSES_MODEL = "env-responses-model"
+  process.env.WEBSEARCH_RESPONSES_BASE_URL = "https://env-responses.example/v1/responses"
+  const provider = await registerWith({ searchApi: "responses", apiKey: "k" })
+  let seen
+  globalThis.fetch = async (url, init) => {
+    seen = { url, init }
+    return {
+      ok: true,
+      status: 200,
+      text: async () => "",
+      json: async () => ({ status: "completed", output: [] }),
+    }
+  }
+  const results = await provider.execute({ query: "hi" }, {})
+  assert.equal(seen.url, "https://env-responses.example/v1/responses")
+  assert.equal(JSON.parse(seen.init.body).model, "env-responses-model")
+  assert.equal(results[0].content, "The search returned no results.")
+
+  const option = await registerWith({
+    searchApi: "responses",
+    apiKey: "k",
+    responsesModel: "option-model",
+    responsesBaseUrl: "https://option.example/responses",
+  })
+  await option.execute({ query: "hi" }, {})
+  assert.equal(seen.url, "https://option.example/responses")
+  assert.equal(JSON.parse(seen.init.body).model, "option-model")
+})
+
+test("responses key separation protects a native proxy credential", async () => {
+  const base = {
+    searchApi: "responses",
+    searchBaseUrl: "https://native-proxy.example",
+    apiKey: "proxy-key",
+  }
+  await assert.rejects(() => registerWith(base), /Responses search would send/)
+
+  const withDeepKey = await registerWith({ ...base, deepApiKey: "deep-key" })
+  let seen
+  globalThis.fetch = async (url, init) => {
+    seen = { url, init }
+    return {
+      ok: true,
+      status: 200,
+      text: async () => "",
+      json: async () => ({ status: "completed", output: [] }),
+    }
+  }
+  await withDeepKey.execute({ query: "hi" }, {})
+  assert.equal(seen.init.headers.authorization, "Bearer deep-key")
+
+  const sameOrigin = await registerWith({
+    ...base,
+    responsesBaseUrl: "https://native-proxy.example/responses",
+  })
+  await sameOrigin.execute({ query: "hi" }, {})
+  assert.equal(seen.url, "https://native-proxy.example/responses")
+  assert.equal(seen.init.headers.authorization, "Bearer proxy-key")
+
+  process.env.WEBSEARCH_SEARCH_BASE_URL = "https://env-proxy.example"
+  await assert.rejects(
+    () => registerWith({ searchApi: "responses", apiKey: "k" }),
+    /Responses search would send/,
+  )
+  delete process.env.WEBSEARCH_SEARCH_BASE_URL
+})
+
+test("responses backend surfaces API errors and abort", async () => {
+  const provider = await registerWith({ searchApi: "responses", apiKey: "k" })
+
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 503,
+    text: async () => JSON.stringify({ error: { message: "overloaded" } }),
+    json: async () => ({}),
+  })
+  await assert.rejects(() => provider.execute({ query: "hi" }, {}), /error 503: overloaded/)
+
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    text: async () => "",
+    json: async () => ({ status: "failed", error: { code: "server_error" } }),
+  })
+  await assert.rejects(() => provider.execute({ query: "hi" }, {}), /server_error/)
+
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    text: async () => "",
+    json: async () => ({ status: "completed" }),
+  })
+  await assert.rejects(() => provider.execute({ query: "hi" }, {}), /invalid response/)
+
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    throw new Error("must not be called")
+  }
+  const pre = new AbortController()
+  pre.abort(new Error("responses-pre-abort"))
+  await assert.rejects(
+    () => provider.execute({ query: "hi" }, { signal: pre.signal }),
+    /responses-pre-abort/,
+  )
+  assert.equal(calls, 0)
+
+  const mid = new AbortController()
+  globalThis.fetch = () => new Promise(() => {})
+  const call = provider.execute({ query: "hi" }, { signal: mid.signal })
+  setTimeout(() => mid.abort(new Error("responses-mid-abort")), 10)
+  await assert.rejects(() => call, /responses-mid-abort/)
+})
+
+test("responses mode is explicit and gated to the deepseek provider by default", async () => {
+  assert.equal(resolveSearchApi({ searchApi: "responses" }), "responses")
+  assert.equal(resolveSearchApi({ searchApi: " RESPONSES " }), "responses")
+  assert.equal(
+    resolveSearchApi({ provider: "anthropic", responsesBaseUrl: "https://x/responses" }),
+    "messages",
+  )
+  assert.equal(resolveSearchApi({}), "native")
+
+  await assert.rejects(
+    () =>
+      plugin.setup({
+        options: { searchApi: "responses", provider: "anthropic", apiKey: "k" },
+        websearch: {
+          async transform() {
+            throw new Error("must not be reached")
+          },
+        },
+      }),
+    /requires the deepseek provider or the responsesBaseUrl/,
+  )
+
+  const custom = await registerWith({
+    searchApi: "responses",
+    provider: "anthropic",
+    apiKey: "k",
+    responsesBaseUrl: "https://responses.example/v1/responses",
+  })
+  let seen
+  globalThis.fetch = async (url) => {
+    seen = url
+    return {
+      ok: true,
+      status: 200,
+      text: async () => "",
+      json: async () => ({ status: "completed", output: [] }),
+    }
+  }
+  await custom.execute({ query: "hi" }, {})
+  assert.equal(seen, "https://responses.example/v1/responses")
+})
+
+test("Code Mode search uses responses and enforces the 8192 schema cap", async () => {
+  const tools = await registerTools({ searchApi: "responses", apiKey: "k" })
+  assert.equal(tools.search.input.properties.query.maxLength, 8192)
+  assert.match(tools.search.description, /Responses API/)
+  assert.ok(tools.deep_search)
+  assert.ok(tools.read_url)
+  assert.ok(tools.image_search)
+
+  let seen
+  globalThis.fetch = async (url, init) => {
+    seen = { url, init }
+    return {
+      ok: true,
+      status: 200,
+      text: async () => "",
+      json: async () => ({
+        status: "completed",
+        output: [
+          {
+            type: "message",
+            phase: "final_answer",
+            content: [{ type: "output_text", text: "Code Mode answer", annotations: [] }],
+          },
+        ],
+      }),
+    }
+  }
+  const result = await tools.search.execute({ query: "hi" }, {})
+  assert.equal(seen.url, RESPONSES_URL)
+  assert.deepEqual(JSON.parse(seen.init.body).tools, [{ type: "web_search" }])
+  assert.equal(result.output.answer, "Code Mode answer")
+  assert.deepEqual(result.output.sources, [])
+  assert.match(result.content, /Code Mode answer/)
 })
