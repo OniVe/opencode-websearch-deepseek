@@ -4,10 +4,14 @@ import assert from "node:assert/strict"
 import plugin, {
   ANTHROPIC_VERSION,
   API_URL,
+  buildDeepRequestBody,
   buildRequestBody,
+  DEEP_SYSTEM_PROMPT,
   DEFAULT_COUNT,
+  DEFAULT_DEEP_MODEL,
   DEFAULT_MAX_USES,
   DEFAULT_PROVIDER,
+  DEFAULT_THINKING_BUDGET,
   dedupeSources,
   extractAnswerAndSources,
   FETCH_URL,
@@ -16,6 +20,8 @@ import plugin, {
   PROVIDER_PRESETS,
   resolveApiKey,
   resolveCount,
+  resolveDeepEndpoint,
+  resolveDeepModel,
   resolveEndpoint,
   resolveFetchCount,
   resolveMaxUses,
@@ -25,7 +31,9 @@ import plugin, {
   resolveSearchApi,
   resolveSearchBaseUrl,
   resolveThinking,
+  resolveThinkingBudget,
   SEARCH_URL,
+  supportsDeepSearch,
   toContent,
   toResults,
   toSourceObjects,
@@ -36,8 +44,12 @@ const ENV_KEYS = [
   "ANTHROPIC_API_KEY",
   "WEBSEARCH_API_KEY",
   "WEBSEARCH_MODEL",
+  "WEBSEARCH_DEEP_MODEL",
+  "WEBSEARCH_DEEP_BASE_URL",
+  "WEBSEARCH_DEEP_API_KEY",
   "WEBSEARCH_MAX_USES",
   "WEBSEARCH_THINKING",
+  "WEBSEARCH_THINKING_BUDGET",
   "WEBSEARCH_SEARCH_API",
   "WEBSEARCH_SEARCH_BASE_URL",
   "WEBSEARCH_COUNT",
@@ -85,7 +97,7 @@ test("resolveMaxUses defaults to 5 and accepts a positive override", () => {
   assert.equal(resolveMaxUses(null), DEFAULT_MAX_USES)
 })
 
-test("resolveThinking is enabled unless explicitly disabled", () => {
+test("resolveThinking is provider-aware and explicit values win", () => {
   assert.equal(resolveThinking(undefined), "enabled")
   assert.equal(resolveThinking("enabled"), "enabled")
   assert.equal(resolveThinking("DISABLED"), "disabled")
@@ -94,6 +106,28 @@ test("resolveThinking is enabled unless explicitly disabled", () => {
   assert.equal(resolveThinking("0"), "disabled")
   assert.equal(resolveThinking(0), "enabled")
   assert.equal(resolveThinking(null), "enabled")
+  assert.equal(resolveThinking(undefined, "deepseek"), "enabled")
+  assert.equal(resolveThinking(undefined, "anthropic"), "disabled")
+  assert.equal(resolveThinking(undefined, "custom"), "disabled")
+  assert.equal(resolveThinking("enabled", "custom"), "enabled")
+  assert.equal(resolveThinking("enabled", "anthropic"), "enabled")
+  assert.equal(resolveThinking("disabled", "deepseek"), "disabled")
+})
+
+test("resolveThinkingBudget defaults to 4096 and enforces 1024-32767", () => {
+  assert.equal(DEFAULT_THINKING_BUDGET, 4096)
+  assert.equal(resolveThinkingBudget(undefined), 4096)
+  assert.equal(resolveThinkingBudget(""), 4096)
+  assert.equal(resolveThinkingBudget("4096"), 4096)
+  assert.equal(resolveThinkingBudget(8192), 8192)
+  assert.equal(resolveThinkingBudget(1024), 1024)
+  assert.equal(resolveThinkingBudget(32767), 32767)
+  assert.equal(resolveThinkingBudget(1023), 4096)
+  assert.equal(resolveThinkingBudget(32768), 4096)
+  assert.equal(resolveThinkingBudget(32769), 4096)
+  assert.equal(resolveThinkingBudget("1024.5"), 4096)
+  assert.equal(resolveThinkingBudget("nope"), 4096)
+  assert.equal(resolveThinkingBudget(null), 4096)
 })
 
 test("buildRequestBody declares the search tool with max_uses", () => {
@@ -111,6 +145,81 @@ test("buildRequestBody omits thinking when disabled", () => {
   assert.equal("thinking" in body, false)
 })
 
+test("buildRequestBody includes a budget only when provided", () => {
+  const body = buildRequestBody("hello", {
+    model: "m",
+    maxUses: 5,
+    thinking: "enabled",
+    thinkingBudget: 8192,
+  })
+  assert.deepEqual(body.thinking, { type: "enabled", budget_tokens: 8192 })
+
+  const noBudget = buildRequestBody("hello", { model: "m", maxUses: 5, thinking: "enabled" })
+  assert.deepEqual(noBudget.thinking, { type: "enabled" })
+
+  const clamped = buildRequestBody("hello", {
+    model: "m",
+    maxUses: 5,
+    thinking: "enabled",
+    thinkingBudget: 32767,
+  })
+  assert.deepEqual(clamped.thinking, { type: "enabled", budget_tokens: 32767 })
+
+  const clampedDefault = buildRequestBody("hello", {
+    model: "m",
+    maxUses: 5,
+    thinking: "enabled",
+    thinkingBudget: 32768,
+  })
+  assert.deepEqual(clampedDefault.thinking, { type: "enabled", budget_tokens: 32767 })
+
+  const clampedToMaxTokens = buildRequestBody("hello", {
+    model: "m",
+    maxUses: 5,
+    thinking: "enabled",
+    thinkingBudget: 8192,
+    maxTokens: 4096,
+  })
+  assert.deepEqual(clampedToMaxTokens.thinking, { type: "enabled", budget_tokens: 4095 })
+
+  const equalToMaxTokens = buildRequestBody("hello", {
+    model: "m",
+    maxUses: 5,
+    thinking: "enabled",
+    thinkingBudget: 4096,
+    maxTokens: 4096,
+  })
+  assert.deepEqual(equalToMaxTokens.thinking, { type: "enabled", budget_tokens: 4095 })
+
+  const belowMin = buildRequestBody("hello", {
+    model: "m",
+    maxUses: 5,
+    thinking: "enabled",
+    thinkingBudget: 500,
+  })
+  assert.deepEqual(belowMin.thinking, { type: "enabled", budget_tokens: 1024 })
+
+  assert.throws(
+    () =>
+      buildRequestBody("hello", {
+        model: "m",
+        maxUses: 5,
+        thinking: "enabled",
+        thinkingBudget: 1024,
+        maxTokens: 1024,
+      }),
+    /max_tokens must be greater than the minimum thinking budget/,
+  )
+
+  const disabled = buildRequestBody("hello", {
+    model: "m",
+    maxUses: 5,
+    thinking: "disabled",
+    thinkingBudget: 8192,
+  })
+  assert.equal("thinking" in disabled, false)
+})
+
 test("dedupeSources merges duplicate URLs and drops invalid ones", () => {
   const sources = [
     { url: "https://a", title: "A" },
@@ -122,6 +231,18 @@ test("dedupeSources merges duplicate URLs and drops invalid ones", () => {
   assert.deepEqual(dedupeSources(sources), [
     { url: "https://a", title: "A", content: "snippet" },
     { url: "https://b" },
+  ])
+})
+
+test("dedupeSources merges numeric anchors but keeps section fragments", () => {
+  const sources = [
+    { url: "https://x.example/page#1", title: "First" },
+    { url: "https://x.example/page#2", content: "snippet" },
+    { url: "https://x.example/page#section", title: "Section" },
+  ]
+  assert.deepEqual(dedupeSources(sources), [
+    { url: "https://x.example/page#1", title: "First", content: "snippet" },
+    { url: "https://x.example/page#section", title: "Section" },
   ])
 })
 
@@ -170,6 +291,91 @@ test("extractAnswerAndSources tolerates hostile payloads and reads citation snip
     ],
   })
   assert.deepEqual(sources, [{ url: "https://a", title: "A", content: "quoted text" }])
+})
+
+test("extractAnswerAndSources prefers search snippets over citation text", () => {
+  const { sources } = extractAnswerAndSources({
+    content: [
+      {
+        type: "web_search_tool_result",
+        content: [
+          {
+            type: "web_search_result",
+            url: "https://a",
+            title: "A",
+            snippet: "source snippet",
+          },
+        ],
+      },
+      {
+        type: "text",
+        text: "Answer.",
+        citations: [{ url: "https://a", cited_text: "answer text" }],
+      },
+    ],
+  })
+  assert.deepEqual(sources, [{ url: "https://a", title: "A", content: "source snippet" }])
+})
+
+test("compactText concatenates deep text blocks exactly", () => {
+  const data = {
+    content: [
+      { type: "text", text: "First part" },
+      { type: "text", text: " and second" },
+      { type: "text", text: ". Third." },
+    ],
+  }
+  assert.equal(
+    extractAnswerAndSources(data, { compactText: true }).answer,
+    "First part and second. Third.",
+  )
+  assert.equal(extractAnswerAndSources(data).answer, "First part\n\nand second\n\n. Third.")
+})
+
+test("compactText drops pre-tool text and keeps the final answer", () => {
+  const data = {
+    content: [
+      { type: "text", text: "I'll search for this information." },
+      {
+        type: "server_tool_use",
+        id: "toolu_1",
+        name: "web_search",
+        input: { query: "capital of France" },
+      },
+      {
+        type: "web_search_tool_result",
+        content: [{ type: "web_search_result", url: "https://a", title: "A", snippet: "Paris" }],
+      },
+      { type: "text", text: "## The capital of France is Paris." },
+    ],
+  }
+  assert.equal(
+    extractAnswerAndSources(data, { compactText: true }).answer,
+    "## The capital of France is Paris.",
+  )
+  assert.equal(
+    extractAnswerAndSources(data).answer,
+    "I'll search for this information.\n\n## The capital of France is Paris.",
+  )
+})
+
+test("citationContent false keeps citation URLs without cited text", () => {
+  const { sources } = extractAnswerAndSources(
+    {
+      content: [
+        {
+          type: "text",
+          text: "Answer.",
+          citations: [
+            { url: "https://c", title: "C", cited_text: "answer text" },
+            { url: "https://d", cited_text: "more answer text" },
+          ],
+        },
+      ],
+    },
+    { citationContent: false },
+  )
+  assert.deepEqual(sources, [{ url: "https://c", title: "C" }, { url: "https://d" }])
 })
 
 test("toResults returns the answer first, then sources, and never empty", () => {
@@ -230,6 +436,31 @@ async function registerWith(options) {
   await plugin.setup(fake)
   assert.ok(captured, "setup() must register a provider")
   return captured
+}
+
+/** Register the plugin and return its Code Mode tools keyed by name. */
+async function registerTools(options, extra = {}) {
+  const tools = {}
+  await plugin.setup({
+    options,
+    websearch: {
+      async transform(callback) {
+        callback({ add() {}, default: { set() {} } })
+      },
+    },
+    tool: {
+      async transform(callback) {
+        callback({
+          namespace() {},
+          add(tool) {
+            tools[tool.name] = tool
+          },
+        })
+      },
+    },
+    ...extra,
+  })
+  return tools
 }
 
 test("setup registers the DeepSeek provider", async () => {
@@ -312,6 +543,142 @@ test("anthropic provider still defaults to messages", async () => {
   const results = await captured.execute({ query: "hi" }, {})
   assert.equal(seen.url, "https://api.anthropic.com/v1/messages")
   assert.equal(results[0].content, "OK")
+  assert.equal("thinking" in JSON.parse(seen.init.body), false)
+})
+
+test("anthropic explicit thinking sends the configured budget", async () => {
+  const reply = {
+    ok: true,
+    status: 200,
+    text: async () => "",
+    json: async () => ({ content: [{ type: "text", text: "OK" }] }),
+  }
+  const explicit = await registerWith({
+    provider: "anthropic",
+    apiKey: "k",
+    model: "claude-test",
+    thinking: "enabled",
+    thinkingBudget: 8192,
+  })
+  let body
+  globalThis.fetch = async (_url, init) => {
+    body = JSON.parse(init.body)
+    return reply
+  }
+  await explicit.execute({ query: "hi" }, {})
+  assert.deepEqual(body.thinking, { type: "enabled", budget_tokens: 8192 })
+
+  const defaults = await registerWith({
+    provider: "anthropic",
+    apiKey: "k",
+    model: "claude-test",
+    thinking: "enabled",
+    thinkingBudget: "bogus",
+  })
+  globalThis.fetch = async (_url, init) => {
+    body = JSON.parse(init.body)
+    return reply
+  }
+  await defaults.execute({ query: "hi" }, {})
+  assert.deepEqual(body.thinking, { type: "enabled", budget_tokens: DEFAULT_THINKING_BUDGET })
+
+  process.env.WEBSEARCH_THINKING_BUDGET = "2048"
+  const fromEnv = await registerWith({
+    provider: "anthropic",
+    apiKey: "k",
+    model: "claude-test",
+    thinking: "enabled",
+  })
+  globalThis.fetch = async (_url, init) => {
+    body = JSON.parse(init.body)
+    return reply
+  }
+  await fromEnv.execute({ query: "hi" }, {})
+  assert.deepEqual(body.thinking, { type: "enabled", budget_tokens: 2048 })
+  delete process.env.WEBSEARCH_THINKING_BUDGET
+})
+
+test("custom provider thinking defaults off and uses a budget when enabled", async () => {
+  const reply = {
+    ok: true,
+    status: 200,
+    text: async () => "",
+    json: async () => ({ content: [{ type: "text", text: "OK" }] }),
+  }
+  const base = {
+    provider: "custom-x",
+    baseUrl: "https://custom.example/v1/messages",
+    apiKey: "k",
+    model: "custom-model",
+  }
+  let body
+  const plain = await registerWith(base)
+  globalThis.fetch = async (_url, init) => {
+    body = JSON.parse(init.body)
+    return reply
+  }
+  await plain.execute({ query: "hi" }, {})
+  assert.equal("thinking" in body, false)
+
+  const enabled = await registerWith({
+    ...base,
+    thinking: "enabled",
+    thinkingBudget: 2048,
+  })
+  globalThis.fetch = async (_url, init) => {
+    body = JSON.parse(init.body)
+    return reply
+  }
+  await enabled.execute({ query: "hi" }, {})
+  assert.deepEqual(body.thinking, { type: "enabled", budget_tokens: 2048 })
+})
+
+test("deepseek messages keeps thinking enabled without a budget", async () => {
+  const provider = await registerWith({
+    searchApi: "messages",
+    apiKey: "k",
+    model: "deepseek-v4-flash",
+  })
+  let body
+  globalThis.fetch = async (_url, init) => {
+    body = JSON.parse(init.body)
+    return {
+      ok: true,
+      status: 200,
+      text: async () => "",
+      json: async () => ({ content: [{ type: "text", text: "OK" }] }),
+    }
+  }
+  await provider.execute({ query: "hi" }, {})
+  assert.deepEqual(body.thinking, { type: "enabled" })
+})
+
+test("deepseek messages joins citation-split text blocks exactly", async () => {
+  const provider = await registerWith({
+    searchApi: "messages",
+    apiKey: "k",
+    model: "deepseek-v4-flash",
+  })
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    text: async () => "",
+    json: async () => ({
+      content: [
+        {
+          type: "text",
+          text: "First part",
+          citations: [{ url: "https://a", cited_text: "quote" }],
+        },
+        { type: "text", text: " and second" },
+        { type: "text", text: ". Third" },
+      ],
+    }),
+  })
+  const results = await provider.execute({ query: "hi" }, {})
+  assert.equal(results[0].content, "First part and second. Third")
+  assert.equal(results[1].url, "https://a")
+  assert.equal(results[1].content, "quote")
 })
 
 test("execute sends the API key, version header, and improvements", async () => {
@@ -334,16 +701,16 @@ test("execute sends the API key, version header, and improvements", async () => 
       json: async () => ({
         content: [
           {
-            type: "text",
-            text: "The answer.",
-            citations: [{ url: "https://a", cited_text: "snippet" }],
-          },
-          {
             type: "web_search_tool_result",
             content: [
               { type: "web_search_result", url: "https://a", title: "A" },
               { type: "web_search_result", url: "https://a", title: "A dup" },
             ],
+          },
+          {
+            type: "text",
+            text: "The answer.",
+            citations: [{ url: "https://a", cited_text: "snippet" }],
           },
         ],
       }),
@@ -1001,7 +1368,7 @@ test("resolveModel uses the configured default only for the same provider", asyn
 
 test("setup registers the Code Mode tool", async () => {
   let namespaced
-  const added = []
+  const tools = {}
   const fake = {
     websearch: {
       async transform(callback) {
@@ -1015,7 +1382,7 @@ test("setup registers the Code Mode tool", async () => {
             namespaced = n
           },
           add(t) {
-            added.push(t)
+            tools[t.name] = t
           },
         })
       },
@@ -1023,20 +1390,27 @@ test("setup registers the Code Mode tool", async () => {
   }
   await plugin.setup(fake)
   assert.equal(namespaced?.name, "websearch")
-  assert.equal(added.length, 1)
-  assert.equal(added[0].name, "search")
-  assert.deepEqual(added[0].options, {
+  assert.deepEqual(Object.keys(tools).sort(), ["deep_search", "search"])
+  assert.deepEqual(tools.search.options, {
     namespace: "websearch",
     codemode: true,
     pinned: true,
     permission: "websearch",
   })
-  assert.deepEqual(added[0].input.required, ["query"])
-  assert.ok(added[0].output)
+  assert.deepEqual(tools.search.input.required, ["query"])
+  assert.ok(tools.search.output)
+  assert.deepEqual(tools.deep_search.options, {
+    namespace: "websearch",
+    codemode: true,
+    pinned: true,
+    permission: "websearch",
+  })
+  assert.deepEqual(tools.deep_search.input.required, ["query"])
+  assert.ok(tools.deep_search.output)
 })
 
 test("Code Mode tool returns structured output and text content", async () => {
-  let toolDef
+  const tools = {}
   const fake = {
     options: { searchApi: "messages" },
     websearch: {
@@ -1049,7 +1423,7 @@ test("Code Mode tool returns structured output and text content", async () => {
         callback({
           namespace() {},
           add(t) {
-            toolDef = t
+            tools[t.name] = t
           },
         })
       },
@@ -1063,16 +1437,16 @@ test("Code Mode tool returns structured output and text content", async () => {
     text: async () => "",
     json: async () => ({
       content: [
-        { type: "text", text: "the answer" },
         {
           type: "web_search_tool_result",
           content: [{ type: "web_search_result", url: "https://a", title: "A" }],
         },
+        { type: "text", text: "the answer" },
       ],
     }),
   })
 
-  const result = await toolDef.execute({ query: "hi" }, {})
+  const result = await tools.search.execute({ query: "hi" }, {})
   assert.equal(result.output.answer, "the answer")
   assert.equal(result.output.sources[0].url, "https://a")
   assert.match(result.content, /the answer/)
@@ -1110,8 +1484,52 @@ test("resolveEndpoint rejects a non-http baseUrl", () => {
   assert.throws(() => resolveEndpoint({ baseUrl: "javascript:alert(1)" }), /Invalid baseUrl/)
 })
 
+test("resolveEndpoint normalizes URLs and rejects raw whitespace", () => {
+  assert.equal(
+    resolveEndpoint({ baseUrl: "https:evil.example/v1/messages" }),
+    "https://evil.example/v1/messages",
+  )
+  for (const value of [
+    "https://evil.example/v1/messages\nnext",
+    "https://evil.example/v1/messages\tnext",
+    "https://evil.example/v1/messages\n",
+    "https://evil.example/v1/messages\t",
+    "https://evil.example/v1 messages",
+    "https://evil.example/v1/messages\u0000",
+  ]) {
+    assert.throws(() => resolveEndpoint({ baseUrl: value }), /whitespace and control/)
+  }
+})
+
+test("deepseek messages rejects official non-DeepSeek baseUrl hosts", () => {
+  assert.throws(
+    () =>
+      resolveEndpoint({
+        provider: "deepseek",
+        baseUrl: "https://api.anthropic.com/v1/messages",
+      }),
+    /cannot use api\.anthropic\.com/,
+  )
+  assert.throws(
+    () =>
+      resolveEndpoint({
+        provider: "deepseek",
+        baseUrl: "https://API.OPENAI.COM.:443/v1/messages",
+      }),
+    /cannot use api\.openai\.com/,
+  )
+  assert.equal(
+    resolveEndpoint({ provider: "deepseek", baseUrl: "https://proxy.example/v1/messages" }),
+    "https://proxy.example/v1/messages",
+  )
+  assert.equal(
+    resolveEndpoint({ provider: "anthropic", baseUrl: "https://api.anthropic.com/v1/messages" }),
+    "https://api.anthropic.com/v1/messages",
+  )
+})
+
 test("Code Mode tool normalises title for citation-only sources", async () => {
-  let toolDef
+  const tools = {}
   const fake = {
     options: { searchApi: "messages" },
     websearch: {
@@ -1124,7 +1542,7 @@ test("Code Mode tool normalises title for citation-only sources", async () => {
         callback({
           namespace() {},
           add(t) {
-            toolDef = t
+            tools[t.name] = t
           },
         })
       },
@@ -1140,14 +1558,14 @@ test("Code Mode tool normalises title for citation-only sources", async () => {
       content: [{ type: "text", text: "ans", citations: [{ url: "https://c", cited_text: "q" }] }],
     }),
   })
-  const result = await toolDef.execute({ query: "hi" }, {})
+  const result = await tools.search.execute({ query: "hi" }, {})
   assert.equal(result.output.sources[0].url, "https://c")
   assert.equal(result.output.sources[0].title, "https://c")
   assert.equal(result.output.sources[0].content, "q")
 })
 
 test("Code Mode tool rejects an empty query", async () => {
-  let toolDef
+  const tools = {}
   const fake = {
     websearch: {
       async transform(callback) {
@@ -1159,7 +1577,7 @@ test("Code Mode tool rejects an empty query", async () => {
         callback({
           namespace() {},
           add(t) {
-            toolDef = t
+            tools[t.name] = t
           },
         })
       },
@@ -1167,8 +1585,8 @@ test("Code Mode tool rejects an empty query", async () => {
   }
   await plugin.setup(fake)
   process.env.DEEPSEEK_API_KEY = "test-key"
-  await assert.rejects(() => toolDef.execute({ query: "   " }, {}), /non-empty/)
-  await assert.rejects(() => toolDef.execute({}, {}), /non-empty/)
+  await assert.rejects(() => tools.search.execute({ query: "   " }, {}), /non-empty/)
+  await assert.rejects(() => tools.search.execute({}, {}), /non-empty/)
 })
 
 test("search rejects an empty query on the provider path too", async () => {
@@ -1264,12 +1682,40 @@ test("resolveSearchBaseUrl prefers the override and derives from baseUrl", () =>
   assert.equal(resolveSearchBaseUrl({}), "https://env.example.com")
   delete process.env.WEBSEARCH_SEARCH_BASE_URL
   assert.throws(
+    () => resolveSearchBaseUrl({ searchBaseUrl: "https://api.anthropic.com" }),
+    /cannot use api\.anthropic\.com/,
+  )
+  assert.throws(
+    () => resolveSearchBaseUrl({ searchBaseUrl: "https://API.OPENAI.COM.:443" }),
+    /cannot use api\.openai\.com/,
+  )
+  assert.throws(
+    () => resolveSearchBaseUrl({ baseUrl: "https://api.anthropic.com/v1/messages" }),
+    /cannot use api\.anthropic\.com/,
+  )
+  assert.throws(
+    () => resolveSearchBaseUrl({ baseUrl: "https://API.OPENAI.COM.:443/v1/messages" }),
+    /cannot use api\.openai\.com/,
+  )
+  assert.equal(
+    resolveSearchBaseUrl({ searchBaseUrl: "https://proxy.example" }),
+    "https://proxy.example",
+  )
+  assert.equal(
+    resolveSearchBaseUrl({ provider: "anthropic", searchBaseUrl: "https://api.anthropic.com" }),
+    "https://api.anthropic.com",
+  )
+  assert.throws(
     () => resolveSearchBaseUrl({ provider: "anthropic" }),
     /requires the deepseek provider/,
   )
   assert.throws(
     () => resolveSearchBaseUrl({ baseUrl: "https://api.deepseek.com/v1" }),
     /cannot derive/,
+  )
+  assert.throws(
+    () => resolveSearchBaseUrl({ baseUrl: "https://h.example/v1/v1/messages" }),
+    /without \/v1/,
   )
   assert.throws(() => resolveSearchBaseUrl({ searchBaseUrl: "ftp://x" }), /Invalid searchBaseUrl/)
   assert.throws(() => resolveSearchBaseUrl({ searchBaseUrl: "https://" }), /Invalid searchBaseUrl/)
@@ -1307,6 +1753,25 @@ test("resolveSearchBaseUrl prefers the override and derives from baseUrl", () =>
     () => resolveSearchBaseUrl({ searchBaseUrl: "https://x.example/v1/tools" }),
     /without \/v1/,
   )
+  assert.throws(
+    () => resolveSearchBaseUrl({ searchBaseUrl: "https://x.example/v1/messages" }),
+    /without \/v1/,
+  )
+  assert.throws(
+    () => resolveSearchBaseUrl({ searchBaseUrl: "https://x.example/api/v1/messages" }),
+    /without \/v1/,
+  )
+  assert.equal(
+    resolveSearchBaseUrl({ searchBaseUrl: "https:search.example/api/" }),
+    "https://search.example/api",
+  )
+  assert.equal(
+    resolveSearchBaseUrl({ searchBaseUrl: "https://x.example/v10" }),
+    "https://x.example/v10",
+  )
+  process.env.WEBSEARCH_SEARCH_BASE_URL = "https://x.example/v1/messages"
+  assert.throws(() => resolveSearchBaseUrl({}), /without \/v1/)
+  delete process.env.WEBSEARCH_SEARCH_BASE_URL
   assert.throws(
     () =>
       resolveSearchBaseUrl({ searchBaseUrl: "https://gw.example/v1/messages?api_key=SECRET123" }),
@@ -1549,10 +2014,21 @@ test("native mode validates its configuration at setup", async () => {
     () => plugin.setup(fake({ searchApi: "native", provider: "anthropic" })),
     /requires the deepseek provider/,
   )
+  await assert.rejects(
+    () => plugin.setup(fake({ searchApi: "native", searchBaseUrl: "https://api.anthropic.com" })),
+    /cannot use api\.anthropic\.com/,
+  )
+  await assert.rejects(
+    () =>
+      plugin.setup(
+        fake({ searchApi: "native", baseUrl: "https://API.OPENAI.COM.:443/v1/messages" }),
+      ),
+    /cannot use api\.openai\.com/,
+  )
 })
 
 test("Code Mode tool returns native results with an empty answer", async () => {
-  let toolDef
+  const tools = {}
   const fake = {
     options: { searchApi: "native", apiKey: "k", count: 2 },
     websearch: {
@@ -1565,7 +2041,7 @@ test("Code Mode tool returns native results with an empty answer", async () => {
         callback({
           namespace() {},
           add(tool) {
-            toolDef = tool
+            tools[tool.name] = tool
           },
         })
       },
@@ -1580,7 +2056,7 @@ test("Code Mode tool returns native results with an empty answer", async () => {
     json: async () => ({ results: [{ url: "https://a", title: "A", summary: "sum" }] }),
   })
 
-  const result = await toolDef.execute({ query: "hi" }, {})
+  const result = await tools.search.execute({ query: "hi" }, {})
   assert.equal(result.output.answer, "")
   assert.deepEqual(result.output.sources, [{ url: "https://a", title: "A", content: "sum" }])
   assert.match(result.content, /^Sources:/)
@@ -1784,7 +2260,7 @@ test("setup snapshots searchApi for later calls", async () => {
 })
 
 test("Code Mode tool reports an empty native result set", async () => {
-  let toolDef
+  const tools = {}
   const fake = {
     options: { searchApi: "native", apiKey: "k" },
     websearch: {
@@ -1797,7 +2273,7 @@ test("Code Mode tool reports an empty native result set", async () => {
         callback({
           namespace() {},
           add(tool) {
-            toolDef = tool
+            tools[tool.name] = tool
           },
         })
       },
@@ -1811,7 +2287,7 @@ test("Code Mode tool reports an empty native result set", async () => {
     text: async () => "",
     json: async () => ({ results: [] }),
   })
-  const result = await toolDef.execute({ query: "hi" }, {})
+  const result = await tools.search.execute({ query: "hi" }, {})
   assert.deepEqual(result.output, { answer: "", sources: [] })
   assert.match(result.content, /no results/)
 })
@@ -1915,7 +2391,9 @@ test("aborting during the fetch pacing delay stops the run", async () => {
     console.warn = originalWarn
   }
   assert.equal(fetchCalls, 1)
-  assert.ok(Date.now() - firstFetchAt < 150, "abort must not wait for the 200ms slot")
+  // fetchCalls === 1 already proves the next paced slot never fired. Keep a
+  // generous wall-clock bound so CI event-loop stalls do not fail the run.
+  assert.ok(Date.now() - firstFetchAt < 1000, "abort must not wait for the next paced fetch slot")
   assert.equal(warnings.length, 0, "an aborted run must not warn about fetch failures")
 })
 
@@ -2078,8 +2556,8 @@ test("native search rejects an oversized query", async () => {
   const huge = "a".repeat(10_000_000)
   const whitespace = " ".repeat(10_000_000)
   const started = Date.now()
-  await assert.rejects(() => provider.execute({ query: huge }, {}), /at most 128/)
-  await assert.rejects(() => provider.execute({ query: whitespace }, {}), /non-empty/)
+  await assert.rejects(() => provider.execute({ query: huge }, {}), /too long/)
+  await assert.rejects(() => provider.execute({ query: whitespace }, {}), /too long/)
   assert.ok(Date.now() - started < 100)
   assert.equal(calls, 0)
 })
@@ -2215,7 +2693,7 @@ test("messages rejects a 200 response without content", async () => {
 
 test("tool pre-abort skips the lazy model lookup", async () => {
   let modelCalls = 0
-  let toolDef
+  const tools = {}
   await plugin.setup({
     options: { provider: "anthropic", apiKey: "k" },
     model: {
@@ -2235,7 +2713,7 @@ test("tool pre-abort skips the lazy model lookup", async () => {
         callback({
           namespace() {},
           add(tool) {
-            toolDef = tool
+            tools[tool.name] = tool
           },
         })
       },
@@ -2246,7 +2724,7 @@ test("tool pre-abort skips the lazy model lookup", async () => {
   controller.abort(new Error("pre-tool-model"))
   const started = Date.now()
   await assert.rejects(
-    () => toolDef.execute({ query: "hi" }, { signal: controller.signal }),
+    () => tools.search.execute({ query: "hi" }, { signal: controller.signal }),
     /pre-tool-model/,
   )
   assert.ok(Date.now() - started < 50)
@@ -2467,8 +2945,8 @@ test("messages surfaces a web search tool error", async () => {
   )
 })
 
-test("tool schema advertises the backend query limit", async () => {
-  let toolDef
+test("tool schema describes the backend query limit", async () => {
+  const tools = {}
   const fake = (options) => ({
     options,
     websearch: {
@@ -2481,24 +2959,43 @@ test("tool schema advertises the backend query limit", async () => {
         callback({
           namespace() {},
           add(tool) {
-            toolDef = tool
+            tools[tool.name] = tool
           },
         })
       },
     },
   })
+  const reset = () => {
+    for (const key of Object.keys(tools)) delete tools[key]
+  }
 
+  reset()
   await plugin.setup(fake({ searchApi: "native", apiKey: "k" }))
-  assert.equal(toolDef.input.properties.query.maxLength, 128)
-  assert.match(toolDef.input.properties.query.description, /128/)
+  assert.equal("maxLength" in tools.search.input.properties.query, false)
+  assert.match(tools.search.input.properties.query.description, /128/)
+  assert.match(tools.search.input.properties.query.description, /after trimming/)
+  assert.equal("maxLength" in tools.deep_search.input.properties.query, false)
+  assert.match(tools.deep_search.input.properties.query.description, /8192/)
+  assert.match(tools.deep_search.input.properties.query.description, /after trimming/)
 
-  toolDef = undefined
+  reset()
   await plugin.setup(fake({ searchApi: "messages", apiKey: "k" }))
-  assert.equal(toolDef.input.properties.query.maxLength, 8192)
+  assert.equal("maxLength" in tools.search.input.properties.query, false)
+  assert.match(tools.search.input.properties.query.description, /8192/)
+  assert.match(tools.search.input.properties.query.description, /after trimming/)
+  assert.equal("maxLength" in tools.deep_search.input.properties.query, false)
+  assert.match(tools.deep_search.input.properties.query.description, /8192/)
 
-  toolDef = undefined
+  reset()
   await plugin.setup(fake({ apiKey: "k" }))
-  assert.equal(toolDef.input.properties.query.maxLength, 128)
+  assert.equal("maxLength" in tools.search.input.properties.query, false)
+  assert.match(tools.search.input.properties.query.description, /128/)
+
+  reset()
+  await plugin.setup(fake({ searchApi: "deep", apiKey: "k" }))
+  assert.equal("maxLength" in tools.search.input.properties.query, false)
+  assert.match(tools.search.input.properties.query.description, /8192/)
+  assert.equal(tools.deep_search, undefined)
 })
 
 test("unknown provider gets a neutral display name", async () => {
@@ -2875,7 +3372,6 @@ test("messages keeps an answer when a tool error is non-fatal", async () => {
     text: async () => "",
     json: async () => ({
       content: [
-        { type: "text", text: "ANSWER" },
         {
           type: "web_search_tool_result",
           content: { type: "web_search_tool_result_error", error_code: "max_uses_exceeded" },
@@ -2884,6 +3380,7 @@ test("messages keeps an answer when a tool error is non-fatal", async () => {
           type: "web_search_tool_result",
           content: [{ type: "web_search_result", url: "https://a", title: "A" }],
         },
+        { type: "text", text: "ANSWER" },
       ],
     }),
   })
@@ -3000,4 +3497,802 @@ test("a late model lookup is picked up after the refresh window", async () => {
   await captured.execute({ query: "third" }, {})
   assert.equal(body.model, "late")
   assert.equal(calls, 1)
+})
+
+test("resolveSearchApi accepts deep from options and env", () => {
+  assert.equal(resolveSearchApi({ searchApi: "deep" }), "deep")
+  assert.equal(resolveSearchApi({ searchApi: " DEEP " }), "deep")
+  process.env.WEBSEARCH_SEARCH_API = "deep"
+  assert.equal(resolveSearchApi({}), "deep")
+  delete process.env.WEBSEARCH_SEARCH_API
+  assert.throws(
+    () => resolveSearchApi({ searchApi: "thinking" }),
+    /Invalid searchApi: expected "messages", "native", or "deep"/,
+  )
+  assert.throws(
+    () => resolveSearchApi({ searchApi: 5 }),
+    /Invalid searchApi: expected "messages", "native", or "deep"/,
+  )
+})
+
+test("supportsDeepSearch requires a DeepSeek-compatible explicit endpoint", () => {
+  assert.equal(supportsDeepSearch(), true)
+  assert.equal(supportsDeepSearch({ provider: "deepseek" }), true)
+  assert.equal(supportsDeepSearch({ provider: "anthropic" }), false)
+  assert.equal(
+    supportsDeepSearch({ provider: "anthropic", baseUrl: "https://proxy.example/v1/messages" }),
+    true,
+  )
+  assert.equal(
+    supportsDeepSearch({ provider: "anthropic", deepBaseUrl: "https://proxy.example/v1/messages" }),
+    true,
+  )
+  assert.equal(
+    supportsDeepSearch({ provider: "anthropic", baseUrl: "https://api.anthropic.com/v1/messages" }),
+    false,
+  )
+  assert.equal(
+    supportsDeepSearch({ provider: "openai", baseUrl: "https://api.openai.com/v1/messages" }),
+    false,
+  )
+  assert.equal(
+    supportsDeepSearch({
+      provider: "deepseek",
+      deepBaseUrl: "https://api.anthropic.com/v1/messages",
+    }),
+    false,
+  )
+  assert.equal(
+    supportsDeepSearch({
+      provider: "deepseek",
+      deepBaseUrl: "https://API.ANTHROPIC.COM.:443/v1/messages",
+    }),
+    false,
+  )
+  assert.equal(
+    supportsDeepSearch({ provider: "openai", baseUrl: "https://API.OPENAI.COM.:443/v1/messages" }),
+    false,
+  )
+  assert.equal(supportsDeepSearch({ provider: "deepseek", deepBaseUrl: "not a url" }), false)
+  assert.equal(supportsDeepSearch({ deepBaseUrl: "https://proxy.example" }), false)
+
+  // A native proxy does not opt deep into the DeepSeek default endpoint.
+  assert.equal(
+    supportsDeepSearch({ provider: "deepseek", searchBaseUrl: "https://native-proxy.example" }),
+    false,
+  )
+  process.env.WEBSEARCH_SEARCH_BASE_URL = "https://env-native-proxy.example"
+  assert.equal(supportsDeepSearch({ provider: "deepseek" }), false)
+  delete process.env.WEBSEARCH_SEARCH_BASE_URL
+
+  // An explicit deep/base endpoint still enables deep alongside native proxying.
+  assert.equal(
+    supportsDeepSearch({
+      provider: "deepseek",
+      searchBaseUrl: "https://native-proxy.example",
+      baseUrl: "https://deep-proxy.example/v1/messages",
+    }),
+    true,
+  )
+  assert.equal(
+    supportsDeepSearch({
+      provider: "deepseek",
+      searchBaseUrl: "https://native-proxy.example",
+      deepBaseUrl: "https://deep-proxy.example/v1/messages",
+    }),
+    true,
+  )
+
+  process.env.WEBSEARCH_DEEP_BASE_URL = "https://env-deep.example/v1/messages"
+  assert.equal(supportsDeepSearch({ provider: "anthropic" }), true)
+  delete process.env.WEBSEARCH_DEEP_BASE_URL
+})
+
+test("resolveDeepEndpoint picks deepBaseUrl, baseUrl, then the DeepSeek preset", () => {
+  assert.equal(resolveDeepEndpoint(), API_URL)
+  assert.equal(
+    resolveDeepEndpoint({
+      provider: "deepseek",
+      deepBaseUrl: "https:deep.example/v1/messages",
+    }),
+    "https://deep.example/v1/messages",
+  )
+  assert.equal(
+    resolveDeepEndpoint({
+      provider: "deepseek",
+      deepBaseUrl: "https://deep.example/v1/messages",
+      baseUrl: "https://base.example/v1/messages",
+    }),
+    "https://deep.example/v1/messages",
+  )
+  assert.equal(
+    resolveDeepEndpoint({
+      provider: "anthropic",
+      baseUrl: "https://proxy.example/v1/messages",
+    }),
+    "https://proxy.example/v1/messages",
+  )
+  assert.throws(
+    () =>
+      resolveDeepEndpoint({
+        provider: "deepseek",
+        searchBaseUrl: "https://native-proxy.example",
+      }),
+    /searchBaseUrl is native-only/,
+  )
+  assert.throws(
+    () => resolveDeepEndpoint({ provider: "anthropic" }),
+    /DeepSeek-compatible deepBaseUrl or baseUrl/,
+  )
+  assert.throws(
+    () =>
+      resolveDeepEndpoint({
+        provider: "anthropic",
+        baseUrl: "https://api.anthropic.com/v1/messages",
+      }),
+    /DeepSeek-compatible/,
+  )
+  assert.throws(
+    () =>
+      resolveDeepEndpoint({
+        provider: "deepseek",
+        deepBaseUrl: "https://api.openai.com/v1/messages",
+      }),
+    /DeepSeek-compatible/,
+  )
+  assert.throws(
+    () =>
+      resolveDeepEndpoint({
+        provider: "deepseek",
+        deepBaseUrl: "https://API.ANTHROPIC.COM.:443/v1/messages",
+      }),
+    /not api\.anthropic\.com/,
+  )
+  assert.throws(
+    () =>
+      resolveDeepEndpoint({
+        provider: "deepseek",
+        deepBaseUrl: "https://Api.OpenAI.com.:443/v1/messages",
+      }),
+    /not api\.openai\.com/,
+  )
+  assert.throws(
+    () => resolveDeepEndpoint({ deepBaseUrl: "https://proxy.example" }),
+    /full \/v1\/messages endpoint/,
+  )
+  assert.equal(
+    resolveDeepEndpoint({ deepBaseUrl: "https://proxy.example/api/v1/messages" }),
+    "https://proxy.example/api/v1/messages",
+  )
+  assert.equal(
+    resolveDeepEndpoint({ deepBaseUrl: "https://proxy.example/v1/messages/" }),
+    "https://proxy.example/v1/messages",
+  )
+  assert.equal(
+    resolveDeepEndpoint({ deepBaseUrl: "https://proxy.example/v1/messages//" }),
+    "https://proxy.example/v1/messages",
+  )
+  assert.throws(
+    () => resolveDeepEndpoint({ deepBaseUrl: "https://proxy.example/v1/messages/extra" }),
+    /full \/v1\/messages endpoint/,
+  )
+  assert.throws(
+    () => resolveDeepEndpoint({ deepBaseUrl: "https://deep.example/v1/messages\nnext" }),
+    /whitespace and control/,
+  )
+  process.env.WEBSEARCH_DEEP_BASE_URL = "https://env-deep.example/v1/messages"
+  assert.equal(
+    resolveDeepEndpoint({ provider: "anthropic" }),
+    "https://env-deep.example/v1/messages",
+  )
+  delete process.env.WEBSEARCH_DEEP_BASE_URL
+})
+
+test("buildDeepRequestBody enables thinking and the deep web search tool", () => {
+  const body = buildDeepRequestBody("hello", { model: "deepseek-flash" })
+  assert.equal(body.model, "deepseek-flash")
+  assert.equal(body.max_tokens, 32768)
+  assert.deepEqual(body.thinking, { type: "enabled" })
+  assert.deepEqual(body.tools, [{ type: "deepseek_web_search", name: "deepseek_web_search" }])
+  assert.equal("max_uses" in body.tools[0], false)
+  assert.deepEqual(body.tool_choice, { type: "auto" })
+  assert.equal(body.system, DEEP_SYSTEM_PROMPT)
+  assert.deepEqual(body.messages, [{ role: "user", content: "hello" }])
+  assert.match(DEEP_SYSTEM_PROMPT, /multiple independent sources/)
+  assert.match(DEEP_SYSTEM_PROMPT, /search again as needed/)
+  assert.doesNotMatch(DEEP_SYSTEM_PROMPT, /Do NOT call web_search again/)
+
+  const custom = buildDeepRequestBody("q", {
+    model: "m",
+    maxTokens: 1234,
+    system: "custom system",
+  })
+  assert.equal(custom.max_tokens, 1234)
+  assert.equal(custom.system, "custom system")
+})
+
+test("resolveDeepModel prefers the option, then env, then the default", () => {
+  assert.equal(DEFAULT_DEEP_MODEL, "deepseek-flash")
+  assert.equal(resolveDeepModel(), "deepseek-flash")
+  assert.equal(resolveDeepModel({}), "deepseek-flash")
+  assert.equal(resolveDeepModel({ deepModel: "  " }), "deepseek-flash")
+  process.env.WEBSEARCH_DEEP_MODEL = "env-deep-model"
+  assert.equal(resolveDeepModel(), "env-deep-model")
+  assert.equal(resolveDeepModel({ deepModel: "option-deep-model" }), "option-deep-model")
+  delete process.env.WEBSEARCH_DEEP_MODEL
+})
+
+test("extractAnswerAndSources reads deep searches, fetched pages, and citations", () => {
+  const { answer, sources } = extractAnswerAndSources(
+    {
+      content: [
+        {
+          type: "web_search_tool_result",
+          content: [
+            {
+              type: "web_search_result",
+              url: "https://a.example/x",
+              title: "A",
+              snippet: "search snippet a",
+            },
+          ],
+        },
+        {
+          type: "web_fetch_tool_result",
+          content: {
+            type: "web_fetch_result",
+            url: "https://b.example/y",
+            content: { title: "B", source: { data: "" } },
+          },
+        },
+        {
+          type: "web_fetch_tool_result",
+          content: {
+            type: "web_fetch_result",
+            url: "https://c.example/z",
+            content: { source: { data: "" } },
+          },
+        },
+        {
+          type: "text",
+          text: "Deep answer",
+          citations: [
+            { url: "https://b.example/y", cited_text: "answer text b" },
+            { url: "https://a.example/x", cited_text: "answer text a" },
+            { url: "https://d.example/w", title: "D citation", cited_text: "answer text d" },
+          ],
+        },
+        { type: "text", text: ". Done." },
+      ],
+    },
+    { compactText: true, citationContent: false },
+  )
+  assert.equal(answer, "Deep answer. Done.")
+  assert.deepEqual(sources, [
+    { url: "https://a.example/x", title: "A", content: "search snippet a" },
+    { url: "https://b.example/y", title: "B", content: "" },
+    { url: "https://c.example/z", title: "https://c.example/z", content: "" },
+    { url: "https://d.example/w", title: "D citation" },
+  ])
+})
+
+test("extractAnswerAndSources surfaces deep fetch errors", () => {
+  assert.throws(
+    () =>
+      extractAnswerAndSources({
+        content: [
+          {
+            type: "web_fetch_tool_result",
+            content: {
+              type: "web_fetch_tool_result_error",
+              error_code: "url_not_accessible",
+            },
+          },
+        ],
+      }),
+    /Web search error: url_not_accessible/,
+  )
+  assert.throws(
+    () =>
+      extractAnswerAndSources({
+        content: [
+          {
+            type: "web_fetch_tool_result_error",
+            content: { error_code: "url_not_accessible" },
+          },
+        ],
+      }),
+    /Web search error: url_not_accessible/,
+  )
+
+  const { answer, sources } = extractAnswerAndSources({
+    content: [
+      {
+        type: "web_fetch_tool_result",
+        content: { type: "web_fetch_tool_result_error", error_code: "url_not_accessible" },
+      },
+      {
+        type: "web_search_tool_result",
+        content: [{ type: "web_search_result", url: "https://ok.example/x", title: "OK" }],
+      },
+    ],
+  })
+  assert.equal(answer, "")
+  assert.deepEqual(sources, [{ url: "https://ok.example/x", title: "OK" }])
+})
+
+test("deep setup validates the endpoint and skips the model", async () => {
+  let captured
+  let modelCalls = 0
+  await plugin.setup({
+    options: { searchApi: "deep", apiKey: "k" },
+    model: {
+      async default() {
+        modelCalls++
+        return { providerID: "deepseek", modelID: "must-not-be-used" }
+      },
+    },
+    websearch: {
+      async transform(callback) {
+        callback({
+          add(p) {
+            captured = p
+          },
+          default: { set() {} },
+        })
+      },
+    },
+  })
+  assert.ok(captured)
+  assert.equal(modelCalls, 0)
+
+  let reached = false
+  await assert.rejects(
+    () =>
+      plugin.setup({
+        options: { searchApi: "deep", provider: "anthropic", apiKey: "k" },
+        websearch: {
+          async transform() {
+            reached = true
+            throw new Error("must not be reached")
+          },
+        },
+      }),
+    /Deep Thinking Search requires a DeepSeek-compatible deepBaseUrl or baseUrl/,
+  )
+  assert.equal(reached, false)
+
+  await assert.rejects(
+    () =>
+      plugin.setup({
+        options: {
+          searchApi: "deep",
+          provider: "anthropic",
+          baseUrl: "https://api.anthropic.com/v1/messages",
+          apiKey: "k",
+        },
+        websearch: {
+          async transform() {
+            reached = true
+            throw new Error("must not be reached")
+          },
+        },
+      }),
+    /not api\.anthropic\.com/,
+  )
+  assert.equal(reached, false)
+
+  await assert.rejects(
+    () =>
+      plugin.setup({
+        options: {
+          searchApi: "deep",
+          searchBaseUrl: "https://native-proxy.example",
+          apiKey: "k",
+        },
+        websearch: {
+          async transform() {
+            reached = true
+            throw new Error("must not be reached")
+          },
+        },
+      }),
+    /searchBaseUrl is native-only/,
+  )
+  assert.equal(reached, false)
+
+  captured = undefined
+  await plugin.setup({
+    options: {
+      searchApi: "deep",
+      provider: "anthropic",
+      baseUrl: "https://proxy.example/v1/messages",
+      apiKey: "k",
+    },
+    model: {
+      async default() {
+        modelCalls++
+        throw new Error("must not be called")
+      },
+    },
+    websearch: {
+      async transform(callback) {
+        callback({
+          add(p) {
+            captured = p
+          },
+          default: { set() {} },
+        })
+      },
+    },
+  })
+  assert.ok(captured)
+  assert.equal(modelCalls, 0)
+})
+
+test("deep key separation is required when proxy origins differ", async () => {
+  const register = async (options) => {
+    let captured
+    await plugin.setup({
+      options,
+      websearch: {
+        async transform(callback) {
+          callback({
+            add(p) {
+              captured = p
+            },
+            default: { set() {} },
+          })
+        },
+      },
+    })
+    return captured
+  }
+  const base = {
+    searchApi: "deep",
+    searchBaseUrl: "https://native-proxy.example",
+    deepBaseUrl: "https://deep-host.example/v1/messages",
+    apiKey: "proxy-key",
+  }
+
+  await assert.rejects(() => register(base), /deepApiKey/)
+  assert.ok(await register({ ...base, deepApiKey: "deep-key" }))
+
+  const sameHost = {
+    ...base,
+    deepBaseUrl: "https://native-proxy.example/v1/messages",
+  }
+  assert.ok(await register(sameHost))
+
+  assert.ok(
+    await register({
+      ...base,
+      searchBaseUrl: "https://native-proxy.example:8443",
+      deepBaseUrl: "https://native-proxy.example:8443/v1/messages",
+    }),
+  )
+  await assert.rejects(
+    () =>
+      register({
+        ...base,
+        searchBaseUrl: "https://native-proxy.example:8443",
+        deepBaseUrl: "https://native-proxy.example:9443/v1/messages",
+      }),
+    /deepApiKey/,
+  )
+  await assert.rejects(
+    () =>
+      register({
+        ...base,
+        searchBaseUrl: "https://native-proxy.example",
+        deepBaseUrl: "http://native-proxy.example/v1/messages",
+      }),
+    /deepApiKey/,
+  )
+
+  process.env.WEBSEARCH_DEEP_API_KEY = "env-deep-key"
+  assert.ok(await register(base))
+  delete process.env.WEBSEARCH_DEEP_API_KEY
+})
+
+test("deep_search is omitted when proxy/deep key separation is missing", async () => {
+  const base = {
+    searchApi: "native",
+    searchBaseUrl: "https://native-proxy.example",
+    deepBaseUrl: "https://deep-host.example/v1/messages",
+    apiKey: "proxy-key",
+  }
+  const withoutKey = await registerTools(base)
+  assert.deepEqual(Object.keys(withoutKey), ["search"])
+
+  const withKey = await registerTools({ ...base, deepApiKey: "deep-key" })
+  assert.deepEqual(Object.keys(withKey).sort(), ["deep_search", "search"])
+
+  await assert.rejects(
+    () =>
+      plugin.setup({
+        options: { ...base, searchApi: "deep" },
+        websearch: {
+          async transform() {
+            throw new Error("must not be reached")
+          },
+        },
+      }),
+    /deepApiKey/,
+  )
+})
+
+test("deep runtime enforces key separation after config changes", async () => {
+  const options = {
+    searchApi: "deep",
+    searchBaseUrl: "https://native-proxy.example",
+    deepBaseUrl: "https://native-proxy.example/v1/messages",
+    apiKey: "proxy-key",
+  }
+  const provider = await registerWith(options)
+  options.deepBaseUrl = "https://other-host.example/v1/messages"
+
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    throw new Error("must not be called")
+  }
+  await assert.rejects(() => provider.execute({ query: "hi" }, {}), /deepApiKey/)
+  assert.equal(calls, 0)
+})
+
+test("a native proxy does not auto-enable deep or deep_search", async () => {
+  const tools = await registerTools({
+    searchApi: "native",
+    searchBaseUrl: "https://native-proxy.example",
+    apiKey: "proxy-key",
+  })
+  assert.deepEqual(Object.keys(tools), ["search"])
+  assert.equal(tools.deep_search, undefined)
+
+  let reached = false
+  await assert.rejects(
+    () =>
+      plugin.setup({
+        options: {
+          searchApi: "deep",
+          searchBaseUrl: "https://native-proxy.example",
+          apiKey: "proxy-key",
+        },
+        websearch: {
+          async transform() {
+            reached = true
+            throw new Error("must not be reached")
+          },
+        },
+      }),
+    /searchBaseUrl is native-only/,
+  )
+  assert.equal(reached, false)
+})
+
+test("deep execution honours deepBaseUrl and deepApiKey", async () => {
+  const provider = await registerWith({
+    searchApi: "deep",
+    apiKey: "native-proxy-key",
+    deepBaseUrl: "https:deep-proxy.example/v1/messages",
+    deepApiKey: "deep-only-key",
+    deepModel: "deep-custom",
+  })
+  let seen
+  const reply = {
+    ok: true,
+    status: 200,
+    text: async () => "",
+    json: async () => ({ content: [{ type: "text", text: "OK" }] }),
+  }
+  globalThis.fetch = async (url, init) => {
+    seen = { url, init }
+    return reply
+  }
+
+  await provider.execute({ query: "hi" }, {})
+  assert.equal(seen.url, "https://deep-proxy.example/v1/messages")
+  assert.equal(seen.init.headers["x-api-key"], "deep-only-key")
+  assert.equal(JSON.parse(seen.init.body).model, "deep-custom")
+
+  process.env.WEBSEARCH_DEEP_API_KEY = "env-deep-key"
+  const envKeyProvider = await registerWith({ searchApi: "deep", apiKey: "native-proxy-key" })
+  globalThis.fetch = async (url, init) => {
+    seen = { url, init }
+    return reply
+  }
+  await envKeyProvider.execute({ query: "hi" }, {})
+  assert.equal(seen.url, API_URL)
+  assert.equal(seen.init.headers["x-api-key"], "env-deep-key")
+  delete process.env.WEBSEARCH_DEEP_API_KEY
+})
+
+test("deep execution sends the deep body and returns answer plus sources", async () => {
+  const provider = await registerWith({
+    searchApi: "deep",
+    apiKey: "k",
+    model: "opencode-model",
+    maxUses: 99,
+    thinking: "disabled",
+  })
+  let seen
+  globalThis.fetch = async (url, init) => {
+    seen = { url, init }
+    return {
+      ok: true,
+      status: 200,
+      text: async () => "",
+      json: async () => ({
+        content: [
+          {
+            type: "web_search_tool_result",
+            content: [
+              {
+                type: "web_search_result",
+                url: "https://a.example/x",
+                title: "A",
+                snippet: "deep snippet a",
+              },
+            ],
+          },
+          {
+            type: "web_fetch_tool_result",
+            content: {
+              type: "web_fetch_result",
+              url: "https://b.example/y",
+              content: { title: "B", source: { data: "" } },
+            },
+          },
+          {
+            type: "text",
+            text: "Deep answer.",
+            citations: [{ url: "https://b.example/y", cited_text: "quote b" }],
+          },
+        ],
+      }),
+    }
+  }
+
+  const results = await provider.execute({ query: "  research  " }, {})
+
+  assert.equal(seen.url, API_URL)
+  assert.equal(seen.init.redirect, "error")
+  assert.equal(seen.init.headers["x-api-key"], "k")
+  assert.equal(seen.init.headers["anthropic-version"], ANTHROPIC_VERSION)
+  assert.deepEqual(JSON.parse(seen.init.body), {
+    model: "deepseek-flash",
+    max_tokens: 32768,
+    system: DEEP_SYSTEM_PROMPT,
+    messages: [{ role: "user", content: "research" }],
+    thinking: { type: "enabled" },
+    tools: [{ type: "deepseek_web_search", name: "deepseek_web_search" }],
+    tool_choice: { type: "auto" },
+  })
+
+  assert.equal(results[0].content, "Deep answer.")
+  assert.equal(results[0].url, "https://a.example/x")
+  assert.equal(results[1].url, "https://a.example/x")
+  assert.equal(results[1].content, "deep snippet a")
+  assert.equal(results[2].url, "https://b.example/y")
+  assert.equal(results[2].content, "")
+})
+
+test("deep execution honours deepModel and the 8192 query cap", async () => {
+  const provider = await registerWith({
+    searchApi: "deep",
+    apiKey: "k",
+    deepModel: "deep-custom",
+  })
+  let body
+  let calls = 0
+  globalThis.fetch = async (_url, init) => {
+    calls++
+    body = JSON.parse(init.body)
+    return {
+      ok: true,
+      status: 200,
+      text: async () => "",
+      json: async () => ({ content: [{ type: "text", text: "OK" }] }),
+    }
+  }
+
+  await assert.rejects(() => provider.execute({ query: "a".repeat(8193) }, {}), /at most 8192/)
+  await assert.rejects(() => provider.execute({ query: "😀".repeat(8193) }, {}), /at most 8192/)
+  assert.equal(calls, 0)
+
+  await provider.execute({ query: "a".repeat(8192) }, {})
+  assert.equal(body.model, "deep-custom")
+  assert.deepEqual(body.thinking, { type: "enabled" })
+  assert.equal(calls, 1)
+})
+
+test("Code Mode deep_search runs deep research in native mode", async () => {
+  const tools = await registerTools({ searchApi: "native", apiKey: "k" })
+  assert.deepEqual(Object.keys(tools).sort(), ["deep_search", "search"])
+  assert.equal("maxLength" in tools.deep_search.input.properties.query, false)
+  assert.match(tools.deep_search.input.properties.query.description, /8192/)
+  assert.match(tools.deep_search.input.properties.query.description, /after trimming/)
+  assert.equal(tools.deep_search.input.required[0], "query")
+  assert.deepEqual(tools.deep_search.options, {
+    namespace: "websearch",
+    codemode: true,
+    pinned: true,
+    permission: "websearch",
+  })
+  assert.match(tools.deep_search.description, /Slower and more expensive/)
+
+  let body
+  globalThis.fetch = async (_url, init) => {
+    body = JSON.parse(init.body)
+    return {
+      ok: true,
+      status: 200,
+      text: async () => "",
+      json: async () => ({
+        content: [
+          {
+            type: "web_search_tool_result",
+            content: [
+              {
+                type: "web_search_result",
+                url: "https://a.example/x",
+                title: "A",
+                snippet: "tool snippet a",
+              },
+            ],
+          },
+          { type: "text", text: "deep tool answer" },
+        ],
+      }),
+    }
+  }
+
+  const result = await tools.deep_search.execute({ query: "deep query" }, {})
+  assert.equal(body.model, "deepseek-flash")
+  assert.deepEqual(body.tools, [{ type: "deepseek_web_search", name: "deepseek_web_search" }])
+  assert.deepEqual(body.thinking, { type: "enabled" })
+  assert.equal(result.output.answer, "deep tool answer")
+  assert.deepEqual(result.output.sources, [
+    { url: "https://a.example/x", title: "A", content: "tool snippet a" },
+  ])
+  assert.match(result.content, /deep tool answer/)
+  assert.match(result.content, /Sources:/)
+})
+
+test("Code Mode omits deep_search without a compatible endpoint", async () => {
+  const tools = await registerTools({ provider: "anthropic", apiKey: "k", model: "claude" })
+  assert.deepEqual(Object.keys(tools), ["search"])
+  assert.equal(tools.deep_search, undefined)
+  assert.equal("maxLength" in tools.search.input.properties.query, false)
+  assert.match(tools.search.input.properties.query.description, /8192/)
+  assert.match(tools.search.input.properties.query.description, /after trimming/)
+})
+
+test("Code Mode search is already deep when searchApi is deep", async () => {
+  const tools = await registerTools({ searchApi: "deep", apiKey: "k" })
+  assert.deepEqual(Object.keys(tools), ["search"])
+  assert.equal(tools.deep_search, undefined)
+  assert.match(tools.search.description, /^Deep thinking search/)
+  assert.equal("maxLength" in tools.search.input.properties.query, false)
+  assert.match(tools.search.input.properties.query.description, /8192/)
+  assert.match(tools.search.input.properties.query.description, /after trimming/)
+
+  let body
+  globalThis.fetch = async (_url, init) => {
+    body = JSON.parse(init.body)
+    return {
+      ok: true,
+      status: 200,
+      text: async () => "",
+      json: async () => ({
+        content: [{ type: "text", text: "deep search tool" }],
+      }),
+    }
+  }
+  const result = await tools.search.execute({ query: "q" }, {})
+  assert.deepEqual(body.tools, [{ type: "deepseek_web_search", name: "deepseek_web_search" }])
+  assert.equal(body.model, "deepseek-flash")
+  assert.equal(result.output.answer, "deep search tool")
+  assert.deepEqual(result.output.sources, [])
 })

@@ -1,10 +1,11 @@
 /**
  * opencode-websearch-deepseek
  *
- * A web search provider for OpenCode's built-in `websearch` tool with two
- * backends: the native DeepSeek Search & Fetch APIs (default for DeepSeek) and
- * the Anthropic Messages protocol with the server-side `web_search_20250305`
- * tool (backward compatibility and non-DeepSeek providers).
+ * A web search provider for OpenCode's built-in `websearch` tool with three
+ * backends: the native DeepSeek Search & Fetch APIs (default for DeepSeek), the
+ * Anthropic Messages protocol with the server-side `web_search_20250305` tool
+ * (backward compatibility and non-DeepSeek providers), and Deep Thinking Search
+ * with the server-side `deepseek_web_search` tool (opt-in, multi-step research).
  * It registers through the OpenCode V2 plugin API (`ctx.websearch.transform`)
  * — no MCP server required — and additionally exposes the same search to Code
  * Mode as the `tools.websearch.search(...)` tool when the runtime supports it.
@@ -12,7 +13,7 @@
  * DeepSeek is the default provider. `searchApi` defaults to `native` for
  * DeepSeek unless a custom `baseUrl` is set, and for any provider when
  * `searchBaseUrl` is set; use `searchApi: "messages"` for the synthesized
- * answer backend.
+ * answer backend or `searchApi: "deep"` for Deep Thinking Search.
  *
  * The native APIs return structured results, and the top results can be
  * enriched with full page Markdown through the Fetch API.
@@ -22,9 +23,13 @@
  *   ANTHROPIC_API_KEY       Anthropic API key (provider "anthropic").
  *   WEBSEARCH_API_KEY       Generic fallback API key.
  *   WEBSEARCH_MODEL         Model override.
+ *   WEBSEARCH_DEEP_MODEL    Deep Thinking Search model, defaults to deepseek-flash.
+ *   WEBSEARCH_DEEP_BASE_URL Deep Thinking Search Messages endpoint override.
+ *   WEBSEARCH_DEEP_API_KEY  API key used only for Deep Thinking Search.
  *   WEBSEARCH_MAX_USES      Max server-side searches per query, defaults to 5.
- *   WEBSEARCH_THINKING      "enabled" (default) or "disabled".
- *   WEBSEARCH_SEARCH_API    "native" (default for deepseek) or "messages".
+ *   WEBSEARCH_THINKING      "enabled" (default for deepseek) or "disabled".
+ *   WEBSEARCH_THINKING_BUDGET  Messages thinking token budget, defaults to 4096.
+ *   WEBSEARCH_SEARCH_API    "native" (default for deepseek), "messages", or "deep".
  *   WEBSEARCH_SEARCH_BASE_URL  Base URL for the native Search & Fetch APIs.
  *   WEBSEARCH_COUNT         Native result count (1-50), defaults to 10.
  *   WEBSEARCH_NEED_CONTENT  "true" to request page content from native search.
@@ -36,6 +41,15 @@ export const DEFAULT_MODEL = "deepseek-v4-flash"
 
 /** Default number of server-side searches the model may run per query. */
 export const DEFAULT_MAX_USES = 5
+
+/** Default thinking token budget for messages providers. */
+export const DEFAULT_THINKING_BUDGET = 4096
+
+/** Minimum accepted thinking token budget. */
+export const MIN_THINKING_BUDGET = 1024
+
+/** Maximum accepted thinking token budget (must stay below the 32768 max_tokens default). */
+export const MAX_THINKING_BUDGET = 32767
 
 /** Anthropic API version header required by the compatibility layer. */
 export const ANTHROPIC_VERSION = "2023-06-01"
@@ -72,6 +86,12 @@ export const FALLBACK_URL = "https://api.deepseek.com"
 
 /** Server-side web search tool type. */
 export const WEB_SEARCH_TOOL_TYPE = "web_search_20250305"
+
+/** Default DeepSeek model used for Deep Thinking Search. */
+export const DEFAULT_DEEP_MODEL = "deepseek-flash"
+
+/** Server-side Deep Thinking Search tool type. */
+export const DEEP_WEB_SEARCH_TOOL_TYPE = "deepseek_web_search"
 
 /** Provider used when the `provider` option is not set. */
 export const DEFAULT_PROVIDER = "deepseek"
@@ -114,6 +134,14 @@ function getPreset(provider: string): ProviderPreset | undefined {
     : undefined
 }
 
+/** Hosts that are known not to serve DeepSeek-compatible web tools. */
+const NON_DEEPSEEK_HOSTS = new Set(["api.anthropic.com", "api.openai.com"])
+
+/** Lowercase a hostname and strip trailing DNS dots before host checks. */
+function normalizeHostname(hostname: string): string {
+  return hostname.toLowerCase().replace(/\.+$/, "")
+}
+
 /**
  * System prompt that keeps the model from emitting tool-call XML or looping on
  * further searches, and makes it answer in the user's language.
@@ -128,6 +156,26 @@ export const SYSTEM_PROMPT = [
   "4. Do NOT call web_search again after you have results.",
   "5. Answer in the same language the user used in their query.",
   "6. If search results are poor or irrelevant, explain why and suggest better keywords.",
+  "",
+  "Your response must be the final answer, not another search request.",
+].join("\n")
+
+/**
+ * System prompt for Deep Thinking Search. It allows (and expects) multiple
+ * search/open/verify rounds before the final answer; it must not stop the model
+ * from searching again while facts are still unverified.
+ */
+export const DEEP_SYSTEM_PROMPT = [
+  "You are a deep web research assistant. Follow these rules strictly:",
+  "",
+  "1. Research the user's query thoroughly with deepseek_web_search. Search,",
+  "   open pages, and search again as needed to build a complete picture.",
+  "2. Verify important facts against multiple independent sources before",
+  "   relying on them. Prefer recent and authoritative information.",
+  "3. Then write a comprehensive, well-structured answer in plain text with",
+  "   specific details, dates, and facts. Cite the sources you used.",
+  "4. Do NOT output tool-call XML (no <invoke> tags).",
+  "5. Answer in the same language the user used in their query.",
   "",
   "Your response must be the final answer, not another search request.",
 ].join("\n")
@@ -148,8 +196,8 @@ export interface DeepSeekSource {
   content?: string
 }
 
-/** Search backend: the Anthropic Messages tool or the native DeepSeek JSON API. */
-export type SearchApi = "messages" | "native"
+/** Search backend: the Anthropic Messages tool, the native DeepSeek JSON API, or Deep Thinking Search. */
+export type SearchApi = "messages" | "native" | "deep"
 
 /** Minimal shape of a native Search API response. */
 export interface NativeSearchResponse {
@@ -161,6 +209,14 @@ export interface BuildRequestOptions {
   model: string
   maxUses: number
   thinking: "enabled" | "disabled"
+  thinkingBudget?: number
+  maxTokens?: number
+  system?: string
+}
+
+/** Options accepted by {@link buildDeepRequestBody}. */
+export interface DeepRequestOptions {
+  model: string
   maxTokens?: number
   system?: string
 }
@@ -246,14 +302,22 @@ export interface WebsearchOptions {
   provider?: string
   /** Full Messages endpoint URL; overrides the preset. */
   baseUrl?: string
+  /** Full Messages endpoint URL for Deep Thinking Search only. */
+  deepBaseUrl?: string
   /** API key; takes precedence over env and the stored credential. */
   apiKey?: string
+  /** Optional API key used only for Deep Thinking Search. */
+  deepApiKey?: string
   /** Model used for search and synthesis. */
   model?: string
+  /** Model used for Deep Thinking Search (default `deepseek-flash`). */
+  deepModel?: string
   /** Max server-side searches per query. */
   maxUses?: number | string
   /** `enabled` or `disabled`. */
   thinking?: string
+  /** Thinking token budget for messages providers (1024-32767). */
+  thinkingBudget?: number | string
   /** Search backend; native for deepseek or when searchBaseUrl is set, else messages. */
   searchApi?: string
   /** Base URL for the native Search & Fetch APIs. */
@@ -286,6 +350,20 @@ function readString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined
 }
 
+/**
+ * Return a non-empty URL string without trimming it, so `parseHttpUrl` can
+ * reject raw leading/trailing whitespace and control characters.
+ */
+function readUrlString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : undefined
+}
+
+/** Read a URL environment variable without trimming its raw whitespace. */
+function readUrlEnv(name: string): string | undefined {
+  const value = process.env[name]
+  return value?.trim() ? value : undefined
+}
+
 /** Resolve the configured provider id. */
 export function resolveProvider(options?: WebsearchOptions): string {
   return readString(options?.provider) ?? DEFAULT_PROVIDER
@@ -293,6 +371,9 @@ export function resolveProvider(options?: WebsearchOptions): string {
 
 /** Parse and validate an http(s) URL; rejects empty authorities and credentials. */
 function parseHttpUrl(value: string, label: string): URL {
+  if (/\s|\p{Cc}/u.test(value)) {
+    throw new Error(`Invalid ${label}: whitespace and control characters are not allowed`)
+  }
   if (/^https?:\/\/[/\\]/i.test(value)) {
     throw new Error(`Invalid ${label}: expected an http(s) URL`)
   }
@@ -316,12 +397,18 @@ function parseHttpUrl(value: string, label: string): URL {
 
 /** Resolve the Messages endpoint for the configured provider. */
 export function resolveEndpoint(options?: WebsearchOptions): string {
-  const override = readString(options?.baseUrl)
-  if (override) {
-    parseHttpUrl(override, "baseUrl")
-    return override
-  }
   const provider = resolveProvider(options)
+  const override = readUrlString(options?.baseUrl)
+  if (override) {
+    const url = parseHttpUrl(override, "baseUrl")
+    const host = normalizeHostname(url.hostname)
+    if (provider === DEFAULT_PROVIDER && NON_DEEPSEEK_HOSTS.has(host)) {
+      throw new Error(
+        `provider "deepseek" cannot use ${host}; set provider "anthropic" or a custom baseUrl`,
+      )
+    }
+    return url.toString()
+  }
   const preset = getPreset(provider)
   if (preset) return preset.endpoint
   throw new Error("Unknown provider: set the baseUrl plugin option to its /v1/messages URL")
@@ -342,19 +429,140 @@ export function defaultSearchApi(options?: WebsearchOptions): SearchApi {
 }
 
 /**
+ * Resolve the explicit deep Messages endpoint, preferring `deepBaseUrl`
+ * (option or env) over the shared `baseUrl`.
+ */
+function readDeepBaseUrl(options?: WebsearchOptions): { value: string; label: string } | undefined {
+  const deepBaseUrl = readUrlString(options?.deepBaseUrl) ?? readUrlEnv("WEBSEARCH_DEEP_BASE_URL")
+  if (deepBaseUrl) return { value: deepBaseUrl, label: "deepBaseUrl" }
+  const baseUrl = readUrlString(options?.baseUrl)
+  return baseUrl ? { value: baseUrl, label: "baseUrl" } : undefined
+}
+
+/** Validate a deep endpoint and reject hosts known not to support DeepSeek tools. */
+function parseDeepHttpUrl(value: string, label: string): string {
+  const url = parseHttpUrl(value, label)
+  const host = normalizeHostname(url.hostname)
+  if (NON_DEEPSEEK_HOSTS.has(host)) {
+    throw new Error(`Deep Thinking Search requires a DeepSeek-compatible ${label}, not ${host}`)
+  }
+  const path = url.pathname.replace(/\/+$/, "")
+  if (!/\/v1\/messages$/i.test(path)) {
+    throw new Error(`Invalid ${label}: expected a full /v1/messages endpoint`)
+  }
+  url.pathname = path
+  return url.toString()
+}
+
+const DEEP_REQUIRES_ENDPOINT =
+  'Deep Thinking Search requires a DeepSeek-compatible deepBaseUrl or baseUrl, or provider "deepseek" without searchBaseUrl (searchBaseUrl is native-only)'
+
+/**
+ * True when a Deep Thinking Search backend can be reached. An explicit
+ * DeepSeek-compatible `deepBaseUrl`/`baseUrl` opts in; otherwise the DeepSeek
+ * provider qualifies only when native traffic is not redirected through a
+ * `searchBaseUrl` proxy (that proxy may be unrelated to DeepSeek).
+ */
+export function supportsDeepSearch(options?: WebsearchOptions): boolean {
+  const explicit = readDeepBaseUrl(options)
+  if (explicit) {
+    try {
+      parseDeepHttpUrl(explicit.value, explicit.label)
+      return true
+    } catch {
+      return false
+    }
+  }
+  if (resolveProvider(options) !== DEFAULT_PROVIDER) return false
+  const searchBaseUrl = readString(options?.searchBaseUrl) ?? readEnv("WEBSEARCH_SEARCH_BASE_URL")
+  return !searchBaseUrl
+}
+
+/**
+ * Resolve the Messages endpoint for Deep Thinking Search: `deepBaseUrl` →
+ * `baseUrl` → the DeepSeek preset when native is not proxied via
+ * `searchBaseUrl`. `searchBaseUrl` is native-only and never enables deep.
+ */
+export function resolveDeepEndpoint(options?: WebsearchOptions): string {
+  const explicit = readDeepBaseUrl(options)
+  if (explicit) return parseDeepHttpUrl(explicit.value, explicit.label)
+  if (resolveProvider(options) === DEFAULT_PROVIDER) {
+    const searchBaseUrl = readString(options?.searchBaseUrl) ?? readEnv("WEBSEARCH_SEARCH_BASE_URL")
+    if (!searchBaseUrl) return API_URL
+  }
+  throw new Error(DEEP_REQUIRES_ENDPOINT)
+}
+
+/**
+ * Refuse to reuse a native proxy credential on a different deep origin
+ * (scheme + host + port). When `searchBaseUrl` is configured and the deep
+ * endpoint points elsewhere, a dedicated `deepApiKey`/`WEBSEARCH_DEEP_API_KEY`
+ * is mandatory.
+ */
+function assertDeepKeySeparation(options?: WebsearchOptions): void {
+  const searchBaseUrl =
+    readUrlString(options?.searchBaseUrl) ?? readUrlEnv("WEBSEARCH_SEARCH_BASE_URL")
+  if (!searchBaseUrl) return
+  const explicit = readDeepBaseUrl(options)
+  if (!explicit) return
+  if (readString(options?.deepApiKey) ?? readEnv("WEBSEARCH_DEEP_API_KEY")) return
+
+  const searchOrigin = normalizedOrigin(parseHttpUrl(searchBaseUrl, "searchBaseUrl"))
+  const deepOrigin = normalizedOrigin(parseHttpUrl(explicit.value, explicit.label))
+  if (searchOrigin !== deepOrigin) {
+    throw new Error(
+      `Deep Thinking Search would send the native proxy API key to ${deepOrigin}, which differs from the searchBaseUrl origin ${searchOrigin}; set the deepApiKey plugin option or WEBSEARCH_DEEP_API_KEY`,
+    )
+  }
+}
+
+/** Normalize a URL origin (scheme + lowercased host + non-default port). */
+function normalizedOrigin(url: URL): string {
+  const port = url.port ? `:${url.port}` : ""
+  return `${url.protocol}//${normalizeHostname(url.hostname)}${port}`
+}
+
+/** True when deep_search can run, including the proxy-to-deep key separation. */
+function canRunDeepSearch(options: WebsearchOptions, searchApi: SearchApi): boolean {
+  if (searchApi === "deep" || !supportsDeepSearch(options)) return false
+  try {
+    assertDeepKeySeparation(options)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Resolve the Deep Thinking Search model: option → env → default. */
+export function resolveDeepModel(options?: WebsearchOptions): string {
+  return readString(options?.deepModel) ?? readEnv("WEBSEARCH_DEEP_MODEL") ?? DEFAULT_DEEP_MODEL
+}
+
+/**
+ * Reject deep mode for a provider that has no DeepSeek-compatible endpoint.
+ * `resolveDeepEndpoint` supplies the precise error for invalid URLs/paths and
+ * known non-DeepSeek hosts instead of a generic support message.
+ */
+function assertDeepSupported(options?: WebsearchOptions): void {
+  resolveDeepEndpoint(options)
+}
+
+/**
  * Resolve the search backend. Unknown explicit values are rejected so a typo
  * does not silently fall back to the other backend.
  */
 export function resolveSearchApi(options?: WebsearchOptions): SearchApi {
   const value = options?.searchApi
   if (value !== undefined && value !== null && typeof value !== "string") {
-    throw new Error('Invalid searchApi: expected "messages" or "native"')
+    throw new Error('Invalid searchApi: expected "messages", "native", or "deep"')
   }
   const raw = readString(value) ?? readEnv("WEBSEARCH_SEARCH_API")
   if (!raw) return defaultSearchApi(options)
   const normalized = raw.toLowerCase()
-  if (normalized === "messages" || normalized === "native") return normalized
-  throw new Error('Invalid searchApi: expected "messages" or "native"')
+  if (normalized === "messages" || normalized === "native" || normalized === "deep") {
+    return normalized
+  }
+  throw new Error('Invalid searchApi: expected "messages", "native", or "deep"')
 }
 
 /**
@@ -365,20 +573,31 @@ export function resolveSearchApi(options?: WebsearchOptions): SearchApi {
  */
 export function resolveSearchBaseUrl(options?: WebsearchOptions): string {
   const strip = (value: string) => value.replace(/\/+$/, "")
+  const provider = resolveProvider(options)
+  const rejectKnownHost = (url: URL, label: string) => {
+    const host = normalizeHostname(url.hostname)
+    if (provider === DEFAULT_PROVIDER && NON_DEEPSEEK_HOSTS.has(host)) {
+      throw new Error(
+        `provider "deepseek" cannot use ${host} for native search; set a custom ${label} or another provider`,
+      )
+    }
+  }
 
-  const override = readString(options?.searchBaseUrl) ?? readEnv("WEBSEARCH_SEARCH_BASE_URL")
+  const override = readUrlString(options?.searchBaseUrl) ?? readUrlEnv("WEBSEARCH_SEARCH_BASE_URL")
   if (override) {
     const url = parseHttpUrl(override, "searchBaseUrl")
+    rejectKnownHost(url, "searchBaseUrl")
     const path = strip(url.pathname)
-    if (/\/v1(\/tools(\/(search|fetch))?)?$/i.test(path)) {
+    if (/(^|\/)v1(\/|$)/i.test(path)) {
       throw new Error("Invalid searchBaseUrl: use the API root without /v1")
     }
     return `${url.origin}${path}`
   }
 
-  const baseUrl = readString(options?.baseUrl)
+  const baseUrl = readUrlString(options?.baseUrl)
   if (baseUrl) {
     const url = parseHttpUrl(baseUrl, "baseUrl")
+    rejectKnownHost(url, "baseUrl")
     const path = strip(url.pathname)
     const suffix = /\/anthropic\/v1\/messages$/i.test(path)
       ? /\/anthropic\/v1\/messages$/i
@@ -390,10 +609,14 @@ export function resolveSearchBaseUrl(options?: WebsearchOptions): string {
         'searchApi "native" cannot derive a base URL from baseUrl: set the searchBaseUrl plugin option',
       )
     }
-    return `${url.origin}${strip(path.replace(suffix, ""))}`
+    const derived = strip(path.replace(suffix, ""))
+    if (/(^|\/)v1(\/|$)/i.test(derived)) {
+      throw new Error("Invalid baseUrl: use the API root without /v1")
+    }
+    return `${url.origin}${derived}`
   }
 
-  if (resolveProvider(options) === DEFAULT_PROVIDER) return NATIVE_BASE_URL
+  if (provider === DEFAULT_PROVIDER) return NATIVE_BASE_URL
   throw new Error(
     'searchApi "native" requires the deepseek provider or the searchBaseUrl plugin option',
   )
@@ -724,13 +947,31 @@ function pickThinking(value: unknown): "enabled" | "disabled" | undefined {
 }
 
 /**
- * Resolve the thinking mode. Only `disabled` disables extended thinking;
- * anything else (including unset) keeps the historical `enabled` behavior.
+ * Resolve the thinking mode. An explicit `enabled`/`disabled` value wins;
+ * otherwise the DeepSeek provider (and an unspecified provider, for backward
+ * compatibility) defaults to enabled, while Anthropic and custom providers
+ * default to disabled.
  */
 export function resolveThinking(
   raw: string | undefined = process.env.WEBSEARCH_THINKING,
+  provider?: string,
 ): "enabled" | "disabled" {
-  return pickThinking(raw) ?? "enabled"
+  return (
+    pickThinking(raw) ??
+    (provider === undefined || provider === DEFAULT_PROVIDER ? "enabled" : "disabled")
+  )
+}
+
+/**
+ * Resolve the messages thinking token budget from a number or plain-integer
+ * string in 1024-32767. Missing or invalid input falls back to 4096.
+ */
+export function resolveThinkingBudget(
+  raw: unknown = process.env.WEBSEARCH_THINKING_BUDGET,
+): number {
+  return (
+    pickIntegerInRange(raw, MIN_THINKING_BUDGET, MAX_THINKING_BUDGET) ?? DEFAULT_THINKING_BUDGET
+  )
 }
 
 /** Build the JSON request body sent to the Messages endpoint. */
@@ -744,9 +985,10 @@ export function buildRequestBody(
     max_uses: options.maxUses,
   }
 
+  const maxTokens = options.maxTokens ?? 32768
   const body: Record<string, unknown> = {
     model: options.model,
-    max_tokens: options.maxTokens ?? 32768,
+    max_tokens: maxTokens,
     // Anthropic-compatible contract: the system prompt is a top-level field,
     // not a `system` role inside `messages`.
     system: options.system ?? SYSTEM_PROMPT,
@@ -756,24 +998,59 @@ export function buildRequestBody(
   }
 
   if (options.thinking === "enabled") {
-    body.thinking = { type: "enabled" }
+    const thinking: Record<string, unknown> = { type: "enabled" }
+    if (options.thinkingBudget !== undefined) {
+      if (maxTokens <= MIN_THINKING_BUDGET) {
+        throw new Error(
+          `max_tokens must be greater than the minimum thinking budget (${MIN_THINKING_BUDGET})`,
+        )
+      }
+      thinking.budget_tokens = Math.max(
+        MIN_THINKING_BUDGET,
+        Math.min(options.thinkingBudget, maxTokens - 1),
+      )
+    }
+    body.thinking = thinking
   }
 
   return body
 }
 
 /**
+ * Build the JSON request body for Deep Thinking Search. The server-side
+ * `deepseek_web_search` tool has no `max_uses`, and thinking is always enabled
+ * (that combination is what makes the search deep).
+ */
+export function buildDeepRequestBody(
+  query: string,
+  options: DeepRequestOptions,
+): Record<string, unknown> {
+  return {
+    model: options.model,
+    max_tokens: options.maxTokens ?? 32768,
+    system: options.system ?? DEEP_SYSTEM_PROMPT,
+    messages: [{ role: "user", content: query }],
+    thinking: { type: "enabled" },
+    tools: [{ type: DEEP_WEB_SEARCH_TOOL_TYPE, name: "deepseek_web_search" }],
+    tool_choice: { type: "auto" },
+  }
+}
+
+/**
  * Merge duplicate sources by URL while preserving first-seen order. Missing
  * `title`/`content` fields are filled from later duplicates; invalid and
- * non-http(s) URLs are dropped.
+ * non-http(s) URLs are dropped. Trailing numeric anchors (`#1`, `#2`) only
+ * affect the dedupe key, so numbered page variants merge while meaningful
+ * fragments such as `#section` stay distinct.
  */
 export function dedupeSources(sources: readonly DeepSeekSource[]): DeepSeekSource[] {
   const byUrl = new Map<string, DeepSeekSource>()
   for (const source of Array.isArray(sources) ? sources : []) {
     if (typeof source?.url !== "string" || !isHttpSourceUrl(source.url)) continue
-    const existing = byUrl.get(source.url)
+    const key = source.url.replace(/#\d+$/, "")
+    const existing = byUrl.get(key)
     if (!existing) {
-      byUrl.set(source.url, { ...source })
+      byUrl.set(key, { ...source })
       continue
     }
     if (!existing.title && source.title) existing.title = source.title
@@ -829,21 +1106,49 @@ export function mapNativeResults(results: unknown): DeepSeekSource[] {
   return dedupeSources(mapped)
 }
 
+/** Options accepted by {@link extractAnswerAndSources}. */
+export interface ExtractOptions {
+  /** Concatenate text blocks exactly as received (deep responses). */
+  compactText?: boolean
+  /** Use `citations[].cited_text` as source content (Anthropic compatibility). */
+  citationContent?: boolean
+}
+
 /**
  * Split a response into a synthesized answer and its source URLs. Sources
  * reported by multiple search rounds are de-duplicated by URL.
+ *
+ * DeepSeek's `cited_text` is answer text around the citation, not source text.
+ * Deep callers therefore pass `{ compactText: true, citationContent: false }`:
+ * source content comes from search snippets, while citations only add
+ * URLs/titles.
  */
-export function extractAnswerAndSources(data: DeepSeekResponse): {
+export function extractAnswerAndSources(
+  data: DeepSeekResponse,
+  options?: ExtractOptions,
+): {
   answer: string
   sources: DeepSeekSource[]
 } {
   const collected: DeepSeekSource[] = []
   const textParts: string[] = []
+  const compactText = options?.compactText === true
+  const citationContent = options?.citationContent !== false
 
   const blocks = Array.isArray(data?.content) ? data.content : []
   let toolError: string | undefined
 
   for (const block of blocks) {
+    // Compact mode keeps only the final answer text after the last tool
+    // result, so a pre-tool preamble cannot leak into the answer.
+    const toolBlock =
+      block?.type === "server_tool_use" ||
+      block?.type === "web_search_tool_result" ||
+      block?.type === "web_search_tool_result_error" ||
+      block?.type === "web_fetch_tool_result" ||
+      block?.type === "web_fetch_tool_result_error"
+    if (compactText && toolBlock) textParts.length = 0
+
     if (block?.type === "web_search_tool_result") {
       if (Array.isArray(block.content)) {
         for (const item of block.content as Array<Record<string, unknown>>) {
@@ -853,9 +1158,11 @@ export function extractAnswerAndSources(data: DeepSeekResponse): {
           if (item?.type === "web_search_result" && typeof item.url === "string") {
             const url = item.url.trim()
             if (!url) continue
+            const snippet = readString(item.snippet)
             collected.push({
               url,
               title: typeof item.title === "string" ? item.title : url,
+              ...(snippet ? { content: snippet } : {}),
             })
           }
         }
@@ -865,23 +1172,64 @@ export function extractAnswerAndSources(data: DeepSeekResponse): {
           toolError = remoteMessage(content.error_code, "web_search_tool_result_error")
         }
       }
-    } else if (block?.type === "text" && typeof block.text === "string" && block.text.trim()) {
-      textParts.push(block.text.trim())
+    } else if (
+      block?.type === "web_fetch_tool_result" ||
+      block?.type === "web_fetch_tool_result_error"
+    ) {
+      const content = block.content as
+        | {
+            type?: unknown
+            url?: unknown
+            title?: unknown
+            content?: { title?: unknown }
+            error_code?: unknown
+          }
+        | undefined
+      if (
+        block.type === "web_fetch_tool_result_error" ||
+        content?.type === "web_fetch_tool_result_error"
+      ) {
+        toolError = remoteMessage(content?.error_code, "web_fetch_tool_result_error")
+      } else if (content && content.type === "web_fetch_result") {
+        const url = readString(content.url)
+        if (url) {
+          const title = readString(content.content?.title) ?? readString(content.title) ?? url
+          // Server-side page content is not exposed here; citations and search
+          // snippets may add metadata/content later through dedupe.
+          collected.push({ url, title, content: "" })
+        }
+      }
+    } else if (block?.type === "text" && typeof block.text === "string") {
+      if (compactText) {
+        // Deep responses split text at citation boundaries; concatenate the
+        // fragments exactly so no artificial paragraph breaks are introduced.
+        textParts.push(block.text)
+      } else if (block.text.trim()) {
+        textParts.push(block.text.trim())
+      }
     }
 
-    // Text blocks may carry `citations[].cited_text` snippets for their sources.
+    // In messages mode, `cited_text` is Anthropic-compatible source snippet
+    // text. In deep mode it is answer text, so it must not become source
+    // content; the citation still contributes its URL and title.
     const citations = (block as { citations?: unknown } | undefined)?.citations
     if (Array.isArray(citations)) {
       for (const citation of citations as Array<Record<string, unknown>>) {
-        const url = typeof citation?.url === "string" ? citation.url.trim() : ""
-        if (url && typeof citation.cited_text === "string" && citation.cited_text.trim()) {
-          collected.push({ url, content: citation.cited_text.trim() })
+        const url = readString(citation?.url)
+        if (!url) continue
+        if (citationContent) {
+          if (typeof citation.cited_text === "string" && citation.cited_text.trim()) {
+            collected.push({ url, content: citation.cited_text.trim() })
+          }
+        } else {
+          const title = readString(citation.title)
+          collected.push(title ? { url, title } : { url })
         }
       }
     }
   }
 
-  const answer = textParts.join("\n\n")
+  const answer = compactText ? textParts.join("").trim() : textParts.join("\n\n")
   const sources = dedupeSources(collected)
   if (toolError && !answer && sources.length === 0) {
     throw new Error(`Web search error: ${toolError}`)
@@ -976,6 +1324,25 @@ async function requireApiKey(
     throw new Error("The API key contains invalid characters")
   }
   return { provider, apiKey }
+}
+
+/**
+ * Resolve the deep-only API key (`deepApiKey` option or
+ * `WEBSEARCH_DEEP_API_KEY`), falling back to the normal provider key. This
+ * keeps a native proxy credential from being sent to DeepSeek by default.
+ */
+async function requireDeepApiKey(
+  ctx: WebsearchContext,
+  options: WebsearchOptions | undefined,
+  signal?: AbortSignal,
+): Promise<string> {
+  assertDeepKeySeparation(options)
+  const override = readString(options?.deepApiKey) ?? readEnv("WEBSEARCH_DEEP_API_KEY")
+  if (!override) return (await requireApiKey(ctx, options, signal)).apiKey
+  if (!/^[\x21-\x7e]+$/.test(override)) {
+    throw new Error("The API key contains invalid characters")
+  }
+  return override
 }
 
 /** Pull a human-readable message out of an OpenAI-style error body. */
@@ -1235,12 +1602,8 @@ export async function searchDeepSeek(
   searchApi: SearchApi = resolveSearchApi(options),
 ): Promise<{ answer: string; sources: DeepSeekSource[] }> {
   const provider = resolveProvider(options)
-  // Reject absurd raw input before any linear work.
-  if (
-    searchApi !== "native" &&
-    typeof query === "string" &&
-    query.length > MAX_RAW_MESSAGE_QUERY_LENGTH
-  ) {
+  // Reject absurd raw input before any linear work, for every backend.
+  if (typeof query === "string" && query.length > MAX_RAW_MESSAGE_QUERY_LENGTH) {
     throw new Error("query is too long")
   }
   const trimmedQuery = typeof query === "string" ? query.trim() : ""
@@ -1258,20 +1621,39 @@ export async function searchDeepSeek(
       return await nativeSearch(ctx, options, trimmedQuery, signal)
     }
 
+    if (searchApi === "deep") assertDeepSupported(options)
     // Resolve the endpoint first so an unknown provider fails before key/model.
-    const endpoint = resolveEndpoint(options)
-    const { apiKey } = await requireApiKey(ctx, options, signal)
-    if (!model) {
-      throw new Error(
-        `No model for provider "${providerLabel(provider)}": set the model plugin option or WEBSEARCH_MODEL`,
-      )
-    }
+    const endpoint = searchApi === "deep" ? resolveDeepEndpoint(options) : resolveEndpoint(options)
+    const apiKey =
+      searchApi === "deep"
+        ? await requireDeepApiKey(ctx, options, signal)
+        : (await requireApiKey(ctx, options, signal)).apiKey
 
-    const body = buildRequestBody(trimmedQuery, {
-      model,
-      maxUses: pickMaxUses(options.maxUses) ?? resolveMaxUses(readEnv("WEBSEARCH_MAX_USES")),
-      thinking: pickThinking(options.thinking) ?? resolveThinking(readEnv("WEBSEARCH_THINKING")),
-    })
+    let body: Record<string, unknown>
+    if (searchApi === "deep") {
+      // Deep Thinking Search always enables thinking and never sends max_uses;
+      // the model comes from deepModel/env, not OpenCode's model lookup.
+      body = buildDeepRequestBody(trimmedQuery, { model: resolveDeepModel(options) })
+    } else {
+      if (!model) {
+        throw new Error(
+          `No model for provider "${providerLabel(provider)}": set the model plugin option or WEBSEARCH_MODEL`,
+        )
+      }
+      const thinking =
+        pickThinking(options.thinking) ?? resolveThinking(readEnv("WEBSEARCH_THINKING"), provider)
+      const thinkingBudget =
+        provider !== DEFAULT_PROVIDER
+          ? (pickIntegerInRange(options.thinkingBudget, MIN_THINKING_BUDGET, MAX_THINKING_BUDGET) ??
+            resolveThinkingBudget(readEnv("WEBSEARCH_THINKING_BUDGET")))
+          : undefined
+      body = buildRequestBody(trimmedQuery, {
+        model,
+        maxUses: pickMaxUses(options.maxUses) ?? resolveMaxUses(readEnv("WEBSEARCH_MAX_USES")),
+        thinking,
+        ...(thinkingBudget !== undefined ? { thinkingBudget } : {}),
+      })
+    }
 
     if (signal?.aborted) throwCancellation(signal, undefined)
     const response = await withAbort(
@@ -1317,6 +1699,14 @@ export async function searchDeepSeek(
       }
       throw new Error("Web search API returned an invalid response")
     }
+    if (searchApi === "deep") {
+      return extractAnswerAndSources(data, { compactText: true, citationContent: false })
+    }
+    if (provider === DEFAULT_PROVIDER) {
+      // DeepSeek Messages responses split text at citation boundaries; join the
+      // fragments exactly while keeping cited_text as Anthropic-style content.
+      return extractAnswerAndSources(data, { compactText: true })
+    }
     return extractAnswerAndSources(data)
   } catch (error) {
     // `fetch`/`json` reject with the raw signal reason; normalise any
@@ -1338,12 +1728,21 @@ export const plugin = {
       // Validate the native endpoint configuration at startup (fail fast).
       resolveSearchBaseUrl(options)
     }
+    if (searchApi === "deep") {
+      // Deep Thinking Search needs an explicit DeepSeek-compatible Messages
+      // endpoint; searchBaseUrl is native-only and must not route deep there.
+      assertDeepSupported(options)
+      assertDeepKeySeparation(options)
+    }
 
-    // Resolve the model once; a timed-out lookup uses the preset immediately
-    // and refreshes in the background when the model API responds.
-    const modelPromise = searchApi === "native" ? undefined : resolveModel(ctx, options)
+    // Resolve the model once (messages only); a timed-out lookup uses the
+    // preset immediately and refreshes in the background when the model API
+    // responds. Native and deep modes never touch OpenCode's model API.
+    const modelPromise = searchApi === "messages" ? resolveModel(ctx, options) : undefined
     const initialModel = modelPromise ? await raceTimeout(modelPromise, 2000) : undefined
-    let cachedModel: string | undefined = initialModel ?? getPreset(provider)?.defaultModel
+    let cachedModel: string | undefined = modelPromise
+      ? (initialModel ?? getPreset(provider)?.defaultModel)
+      : undefined
     let modelResolved = initialModel !== undefined
     let refreshing = false
     const refreshModel = () => {
@@ -1363,7 +1762,7 @@ export const plugin = {
     }
     let nextModelRetry = 0
     const getModel = async (signal?: AbortSignal): Promise<string | undefined> => {
-      if (searchApi === "native") return undefined
+      if (searchApi !== "messages") return undefined
       if (signal?.aborted) throwCancellation(signal, undefined)
       if (modelResolved) return cachedModel
       if (cachedModel) {
@@ -1419,42 +1818,47 @@ export const plugin = {
       try {
         await tool.transform((editor) => {
           editor.namespace({ name: "websearch", description: "Web search" })
+          const output = {
+            type: "object",
+            properties: {
+              answer: { type: "string" },
+              sources: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    url: { type: "string" },
+                    title: { type: "string" },
+                    content: { type: "string" },
+                  },
+                  required: ["url", "title"],
+                },
+              },
+            },
+            required: ["answer", "sources"],
+          }
           editor.add({
             name: "search",
-            description: "Search the web and return relevant results with source URLs.",
+            description:
+              searchApi === "deep"
+                ? "Deep thinking search: multi-step web research that searches, opens pages, and verifies facts before answering."
+                : "Search the web and return relevant results with source URLs.",
             input: {
               type: "object",
               properties: {
                 query: {
                   type: "string",
                   minLength: 1,
-                  maxLength: searchApi === "native" ? 128 : MAX_MESSAGE_QUERY_LENGTH,
                   description:
-                    searchApi === "native" ? "Search query (up to 128 characters)" : "Search query",
+                    searchApi === "native"
+                      ? "Search query (up to 128 characters after trimming)"
+                      : "Search query (up to 8192 characters after trimming)",
                 },
               },
               required: ["query"],
               additionalProperties: false,
             },
-            output: {
-              type: "object",
-              properties: {
-                answer: { type: "string" },
-                sources: {
-                  type: "array",
-                  items: {
-                    type: "object",
-                    properties: {
-                      url: { type: "string" },
-                      title: { type: "string" },
-                      content: { type: "string" },
-                    },
-                    required: ["url", "title"],
-                  },
-                },
-              },
-              required: ["answer", "sources"],
-            },
+            output,
             options: {
               namespace: "websearch",
               codemode: true,
@@ -1479,6 +1883,52 @@ export const plugin = {
               }
             },
           })
+
+          // In deep mode `search` already runs Deep Thinking Search; otherwise
+          // expose it as an explicit opt-in tool only when it can actually run
+          // (including proxy/deep key separation).
+          if (canRunDeepSearch(options, searchApi)) {
+            editor.add({
+              name: "deep_search",
+              description:
+                "Deep thinking search: multi-step web research that searches, opens pages, and verifies facts before answering. Slower and more expensive than `search`.",
+              input: {
+                type: "object",
+                properties: {
+                  query: {
+                    type: "string",
+                    minLength: 1,
+                    description: "Research query (up to 8192 characters after trimming)",
+                  },
+                },
+                required: ["query"],
+                additionalProperties: false,
+              },
+              output,
+              options: {
+                namespace: "websearch",
+                codemode: true,
+                pinned: true,
+                permission: "websearch",
+              },
+              execute: async (input: { query?: unknown }, context: { signal?: AbortSignal }) => {
+                const query = typeof input?.query === "string" ? input.query : ""
+                if (context?.signal?.aborted) throwCancellation(context.signal, undefined)
+                const { answer, sources } = await searchDeepSeek(
+                  ctx,
+                  options,
+                  undefined,
+                  query,
+                  context?.signal,
+                  "deep",
+                )
+                return {
+                  output: { answer, sources: toSourceObjects(sources) },
+                  content: toContent(answer, sources) || "The search returned no results.",
+                }
+              },
+            })
+          }
         })
       } catch (error) {
         // Best effort: the websearch provider still works without the tool.

@@ -7,7 +7,8 @@
 
   <p align="center">
     Native DeepSeek Search &amp; Fetch for OpenCode's built-in <code>websearch</code> tool.
-    Structured sources by default for DeepSeek; the Anthropic Messages backend remains available for synthesized answers.
+    Structured sources by default for DeepSeek; the Anthropic Messages backend remains available for synthesized answers,
+    and Deep Thinking Search is opt-in for multi-step research.
     <br />
     <a href="#usage"><strong>Explore the docs »</strong></a>
     <br />
@@ -50,6 +51,7 @@
         <li><a href="#quick-start">Quick Start</a></li>
         <li><a href="#native-search--fetch">Native Search &amp; Fetch</a></li>
         <li><a href="#messages-backward-compatibility">Messages (Backward Compatibility)</a></li>
+        <li><a href="#deep-thinking-search">Deep Thinking Search</a></li>
         <li><a href="#code-mode">Code Mode</a></li>
         <li>
           <a href="#configuration">Configuration</a>
@@ -90,7 +92,9 @@ speaks DeepSeek's JSON Search & Fetch APIs, returns structured sources for the
 calling model to synthesize an answer from, and exposes the same search to Code
 Mode as `tools.websearch.search(...)` when the runtime supports tools. An
 Anthropic Messages backend with the server-side `web_search_20250305` tool
-remains available when a ready-made answer is needed.
+remains available when a ready-made answer is needed, and an opt-in Deep
+Thinking Search backend runs multi-step research with the server-side
+`deepseek_web_search` tool.
 
 Here's why:
 
@@ -99,14 +103,17 @@ Here's why:
   intermediate synthesis step.
 * **No extra service** — the provider lives inside OpenCode's plugin runtime and
   has zero runtime dependencies (it uses the global `fetch`).
-* **Two backends, one config** — native DeepSeek Search & Fetch is the default
+* **Three modes, one config** — native DeepSeek Search & Fetch is the default
   for DeepSeek; the legacy Messages backend (server-side `web_search_20250305`)
   remains the default for other providers without a native `searchBaseUrl` and
-  can be selected explicitly with `searchApi: "messages"`. Presets cover
-  `deepseek` and `anthropic`; custom endpoints use `baseUrl` for Messages or
-  `searchBaseUrl` for a DeepSeek-compatible native API.
+  can be selected explicitly with `searchApi: "messages"`; Deep Thinking Search
+  (`searchApi: "deep"`) is opt-in for multi-step research. Presets cover
+  `deepseek` and `anthropic`; custom endpoints use `baseUrl` or
+  `deepBaseUrl` for Messages/deep or `searchBaseUrl` for a DeepSeek-compatible
+  native API.
 * **Tunable** — native `count`, `needContent`, and `fetch`; messages `model`,
-  `maxUses`, and `thinking`.
+  `maxUses`, `thinking`, and `thinkingBudget`; deep `deepModel`, `deepBaseUrl`,
+  and `deepApiKey`.
 * **Available through both surfaces** — the same search works through the
   built-in `websearch` tool and Code Mode, with a pinned tool, a `websearch`
   permission, and abort-signal support.
@@ -136,6 +143,11 @@ Here's why:
    `web_search_20250305` server-side tool enabled. The provider searches and
    writes a synthesized answer; the plugin returns that answer plus the
    de-duplicated source URLs.
+4. **`searchApi: "deep"`**: the plugin sends the query to a DeepSeek-compatible
+   Messages endpoint with the `deepseek_web_search` server-side tool and
+   thinking enabled. The model searches, opens pages, and verifies facts over
+   several steps (up to roughly 20 tool calls), then writes an answer with
+   citations. The plugin returns that answer plus the de-duplicated source URLs.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -252,9 +264,9 @@ APIs instead of the Messages tool:
 * `fetch: N` then calls `POST /v1/tools/fetch` for the top N results and
   replaces their content with full page Markdown. Fetch is best effort: the
   search still succeeds if a page cannot be retrieved. Search starts and fetch
-  starts are each paced process-wide by about 210 ms (below the 5 QPS limit;
-  the Search and Fetch quotas are independent); failures are reported once via
-  `console.warn`.
+  starts are each paced process-wide by a conservative ~210 ms interval; the
+  current account limits are 100 QPS for Search and 25 QPS for Fetch, with
+  independent quotas. Failures are reported once via `console.warn`.
 * The native Search API does **not** synthesize an answer, so `answer` is `""`;
   the provider returns the source list and `tools.websearch.search` returns
   `{ answer: "", sources }`. The model reads the source content.
@@ -262,22 +274,26 @@ APIs instead of the Messages tool:
   `site_icon`, `date`, `authority`, and `rerank_score` are present in the API
   response but are not exposed.
 * The base URL defaults to `https://api.deepseek.com` and can be overridden with
-  `searchBaseUrl` (an origin or path prefix without `/v1`; the `/v1/tools/*`
-  suffix is appended, and a `/v1` suffix is rejected). It is also derived from
-  a custom `baseUrl` by stripping the `/anthropic/v1/messages` or `/v1/messages`
+  `searchBaseUrl` (an origin or path prefix; the `/v1/tools/*` suffix is
+  appended, and any `/v1` path segment is rejected). It is also derived from a
+  custom `baseUrl` by stripping the `/anthropic/v1/messages` or `/v1/messages`
   suffix. For non-DeepSeek providers (or base URLs without that suffix) set
   `searchBaseUrl` or keep `searchApi: "messages"`.
+* With `provider: "deepseek"`, native `searchBaseUrl` and a derived `baseUrl`
+  must not point at known non-DeepSeek hosts (`api.anthropic.com`,
+  `api.openai.com`, including trailing DNS dots, mixed case, and ports). Custom
+  native proxies are allowed.
 * `searchApi` is fixed when the plugin loads; `searchBaseUrl`, `count`,
   `needContent`, and `fetch` are read on each call.
 * Queries are limited to 1–128 Unicode characters by the native API; the plugin
   rejects longer queries before the request. The messages backend caps queries
   at 8192 characters.
 * Billing: direct Search and Fetch calls cost $0.75 per 1,000 successful
-  requests each, with 5 QPS per API (Search and Fetch quotas are independent).
-  Server-side tool calls made through Harness/Claude Code/Codex follow those
-  products' terms; this plugin's native mode calls the APIs directly. Query
-  operators (`site:`, `-site:`, `"..."`, `lang:`, `after:`, `before:`) are
-  passed through unchanged.
+  requests each; the current account limits are 100 QPS for Search and 25 QPS
+  for Fetch, with independent quotas. This plugin's native mode calls the APIs
+  directly, so those per-request charges apply; server-side web tools are
+  token-billed instead. Query operators (`site:`, `-site:`, `"..."`, `lang:`,
+  `after:`, `before:`) are passed through unchanged.
 * There is no client-side timeout: a slow page can delay a `fetch` call until
   the API's own timeout. Prefer `https` for the base URL; an `http` endpoint
   sends the API key in clear text. Responses are capped at 8 MiB (success) and
@@ -290,9 +306,83 @@ APIs instead of the Messages tool:
 Set `searchApi: "messages"` to keep the legacy Anthropic-compatible backend:
 the provider runs the server-side `web_search_20250305` tool and returns a
 synthesized answer plus citations. It is also the default for other providers
-without a `searchBaseUrl`. `model`, `maxUses`, and `thinking` apply only in
-this mode. Use it when a consumer needs a ready answer, for complex multi-round
-research, or with Anthropic.
+without a `searchBaseUrl`. `model`, `maxUses`, `thinking`, and `thinkingBudget`
+apply only in this mode. Thinking defaults to enabled for DeepSeek and disabled
+for Anthropic/custom providers. Use it when a consumer needs a ready answer, for
+complex multi-round research, or with Anthropic.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+### Deep Thinking Search
+
+Deep Thinking Search is **opt-in** and runs DeepSeek's multi-step research: with
+thinking enabled, the server-side `deepseek_web_search` tool lets the model
+search, open pages, and find text in pages on its own — checking facts as it
+reasons — before writing a final answer with citations. It typically makes up to
+about 20 tool calls, so it is slower and more expensive than native search or
+classic Messages search.
+
+Enable it for the built-in `websearch` tool and `tools.websearch.search(...)`:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "opencode-websearch-deepseek",
+      "options": {
+        "searchApi": "deep",
+        "deepModel": "deepseek-flash"
+      }
+    }
+  ]
+}
+```
+
+In Code Mode, `tools.websearch.deep_search({ query })` runs the same deep
+research per call without switching the whole plugin to deep mode. It is
+registered only when deep is available and `searchApi` is not already `"deep"`
+(in deep mode `search` itself is deep, so the duplicate tool is omitted):
+
+```js
+const { answer, sources } = await tools.websearch.deep_search({
+  query: "What changed in DeepSeek V4.1?",
+})
+return { answer, top: sources.slice(0, 3).map((s) => s.url) }
+```
+
+* `deepModel` selects the model; it defaults to `deepseek-flash` and can also be
+  set with `WEBSEARCH_DEEP_MODEL`. `model` does not apply to deep mode.
+* Deep endpoint: `deepBaseUrl` (or `WEBSEARCH_DEEP_BASE_URL`) wins, then
+  `baseUrl`; both must be full DeepSeek-compatible `.../v1/messages` endpoints
+  (a bare origin or another path is rejected; trailing slashes are normalized).
+  Without either, deep uses the DeepSeek preset only when the provider is
+  `deepseek` and no `searchBaseUrl` is configured. A native `searchBaseUrl`
+  proxy is native-only and does not auto-enable deep; set `deepBaseUrl` or
+  `baseUrl` to opt in. Known non-DeepSeek hosts (`api.anthropic.com`,
+  `api.openai.com`, including trailing DNS dots) are rejected; other custom
+  endpoints are trusted as DeepSeek-compatible.
+* `deepApiKey` (or `WEBSEARCH_DEEP_API_KEY`) is used only for deep requests and
+  falls back to the normal key. When `searchBaseUrl` is set and the deep origin
+  (scheme + host + port) differs from it, the dedicated deep key is required so
+  a native proxy credential is never sent to another origin. A same-origin deep
+  endpoint may reuse the normal key.
+* Thinking is always enabled in deep mode, and `max_uses` is not sent:
+  `maxUses`, `thinking`, and `thinkingBudget` do not apply. `count`,
+  `needContent`, and `fetch` are native-only knobs and are ignored.
+* This is a separate server-side tool chain from native Search & Fetch: the
+  request declares `deepseek_web_search`, and DeepSeek performs the search and
+  page reads. It does not call `/v1/tools/search` or `/v1/tools/fetch`.
+* Billing: deep responses are billed as model token usage. Per the
+  [Search & Fetch pricing page][deepseek-search-guide-url], server-side searches
+  and page fetches are not charged per request; verify DeepSeek pricing for
+  current terms.
+
+In deep mode each source's `content` is the search result snippet; opened pages
+contribute their URL and title because DeepSeek does not expose page text in the
+deep chain. Citations serve as links and titles, not source text: DeepSeek's
+`cited_text` is the answer text around the citation, so it is not copied into
+source content.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -306,12 +396,34 @@ const { answer, sources } = await tools.websearch.search({ query: "OpenCode plug
 return { answer, top: sources.slice(0, 3).map((s) => s.url) }
 ```
 
+When Deep Thinking Search is available, the plugin also registers
+`tools.websearch.deep_search(...)` for a deep run on demand:
+
+```js
+const { answer, sources } = await tools.websearch.deep_search({
+  query: "What changed in DeepSeek V4.1?",
+})
+return { answer, sources }
+```
+
+Its output shape is the same `{ answer, sources }` with `{ url, title, content }`
+items. `deep_search` is registered only when deep is available and runnable: an
+explicit DeepSeek-compatible `deepBaseUrl`/`baseUrl` is set, or the provider is
+`deepseek` without a `searchBaseUrl` proxy. A native proxy therefore does not
+add the deep tool. If a native proxy and the deep endpoint use different origins
+and no dedicated deep key is configured, `deep_search` is omitted instead of
+being advertised unusable. `deep_search` is also omitted when `searchApi` is
+already `"deep"` because `search` is deep in that mode.
+
 * The tool is `pinned`, so it stays visible in the Code Mode catalog.
 * It declares `permission: "websearch"`; a matching deny rule
   (`{ "action": "websearch", "resource": "*", "effect": "deny" }`) hides it.
 * It receives `context.signal`, so cancelling `execute` aborts the request.
 * The structured `output` is `{ answer, sources }`; `sources` items carry
   `{ url, title, content }`.
+* The query input has no schema `maxLength`: the provider trims it and then
+  enforces 128 code points for native or 8192 for messages/deep, as stated in
+  the tool description.
 * If the runtime has no `ctx.tool`, the plugin still loads and the built-in
   `websearch` provider keeps working.
 
@@ -346,13 +458,17 @@ from `ctx.options`):
 | Option          | Default                     | Description                                            |
 | --------------- | --------------------------- | ------------------------------------------------------ |
 | `provider`      | `deepseek`                  | Preset (`deepseek`, `anthropic`) or any integration id. |
-| `baseUrl`       | provider endpoint           | Full Anthropic-compatible `/v1/messages` URL override. |
+| `baseUrl`       | provider endpoint           | Shared `/v1/messages` endpoint for messages and deep.  |
+| `deepBaseUrl`   | —                           | Deep-only DeepSeek-compatible `/v1/messages` endpoint. |
 | `apiKey`        | —                           | API key; takes precedence over env and the credential. |
+| `deepApiKey`    | —                           | Deep-only API key; falls back to the normal key.       |
 | `model`         | provider default            | Model used for search and synthesis (`messages`).      |
+| `deepModel`     | `deepseek-flash`            | Model used for Deep Thinking Search (`deep`).          |
 | `maxUses`       | `5`                         | Max server-side searches per query (`messages`).       |
-| `thinking`      | `enabled`                   | `enabled` or `disabled` (`messages`).                  |
-| `searchApi`     | see below                   | `native` (DeepSeek JSON APIs) or `messages` (answer).  |
-| `searchBaseUrl` | derived                     | Base URL (origin/prefix) for the native APIs.          |
+| `thinking`      | provider-aware              | `enabled` or `disabled` (`messages`).                  |
+| `thinkingBudget` | `4096`                     | Messages thinking budget, 1024–32767.                   |
+| `searchApi`     | see below                   | `native`, `messages`, or `deep` (multi-step research). |
+| `searchBaseUrl` | derived                     | Native API base URL without a `/v1` path segment.      |
 | `count`         | `10`                        | Native results to request (1–50).                      |
 | `needContent`   | `false`                     | Pass `need_content` to the native Search API.          |
 | `fetch`         | `0`                         | Fetch full page Markdown for the top N native results. |
@@ -360,9 +476,25 @@ from `ctx.options`):
 When `searchApi` is unset, a `searchBaseUrl` (option or env) selects `native`
 for any provider and takes priority over `baseUrl`. Otherwise `native` is used
 for `deepseek` unless a custom `baseUrl` (Messages endpoint) is configured, and
-`messages` is used for other providers.
+`messages` is used for other providers. Deep is never selected by default; set
+`searchApi: "deep"` explicitly. Setting only `deepBaseUrl` enables the
+`deep_search` tool but does not switch `searchApi` away from its normal default.
 
-`count`, `needContent`, and `fetch` are ignored in `messages` mode.
+`model`, `maxUses`, `thinking`, and `thinkingBudget` are ignored in `deep` mode:
+deep always enables thinking and never sends `max_uses` or a budget. `deepModel`
+applies only to deep. `count`, `needContent`, and `fetch` are ignored in
+`messages` and `deep` modes.
+
+Thinking in `messages` mode defaults to enabled for DeepSeek and disabled for
+Anthropic and custom providers. When thinking is explicitly enabled for
+Anthropic or a custom Messages-compatible provider, the plugin sends
+`budget_tokens` from `thinkingBudget` / `WEBSEARCH_THINKING_BUDGET`; DeepSeek
+does not send a budget. A custom DeepSeek-compatible provider can opt in with
+`thinking: "enabled"`. This is the legacy budgeted-thinking shape; current
+Anthropic models may use different thinking controls.
+
+`searchBaseUrl` is native-only, must not contain a `/v1` path segment, and does
+not enable deep. Use `deepBaseUrl` or `baseUrl` for deep.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -373,11 +505,15 @@ for `deepseek` unless a custom `baseUrl` (Messages endpoint) is configured, and
 | `DEEPSEEK_API_KEY`          | deepseek  | API key for the default provider.                     |
 | `ANTHROPIC_API_KEY`         | anthropic | API key for the `anthropic` provider.                 |
 | `WEBSEARCH_API_KEY`         | any       | Generic fallback API key.                             |
-| `WEBSEARCH_MODEL`           | any       | Model override (`messages`).                          |
-| `WEBSEARCH_MAX_USES`        | any       | Max searches per query, positive integer (default 5). |
-| `WEBSEARCH_THINKING`        | any       | `enabled` (default) or `disabled`.                    |
-| `WEBSEARCH_SEARCH_API`      | any       | `native` (default for deepseek) or `messages`.        |
-| `WEBSEARCH_SEARCH_BASE_URL` | any       | Base URL for the native Search & Fetch APIs.          |
+| `WEBSEARCH_MODEL`           | messages  | Model override (`messages`).                          |
+| `WEBSEARCH_DEEP_MODEL`      | deep      | Deep Thinking Search model (default `deepseek-flash`).|
+| `WEBSEARCH_DEEP_BASE_URL`   | deep      | Deep-only `/v1/messages` endpoint override.           |
+| `WEBSEARCH_DEEP_API_KEY`    | deep      | Deep-only API key; falls back to the normal key.      |
+| `WEBSEARCH_MAX_USES`        | messages  | Max searches per query, positive integer (default 5). |
+| `WEBSEARCH_THINKING`        | messages  | `enabled` or `disabled`; provider-aware default.      |
+| `WEBSEARCH_THINKING_BUDGET` | messages  | Messages budget, 1024–32767 (default 4096).           |
+| `WEBSEARCH_SEARCH_API`      | any       | `native` (default for deepseek), `messages`, or `deep`.|
+| `WEBSEARCH_SEARCH_BASE_URL` | any       | Native API base URL without a `/v1` segment.          |
 | `WEBSEARCH_COUNT`           | native    | Results per native search (1–50, default 10).         |
 | `WEBSEARCH_NEED_CONTENT`    | native    | `true` to request page content.                       |
 | `WEBSEARCH_FETCH`           | native    | Fetch full Markdown for the top N results (default 0).|
@@ -386,26 +522,52 @@ for `deepseek` unless a custom `baseUrl` (Messages endpoint) is configured, and
 
 #### Resolution Order
 
-* **API key:** `options.apiKey` → provider env var (`DEEPSEEK_API_KEY` /
-  `ANTHROPIC_API_KEY`, then `WEBSEARCH_API_KEY`) → credential OpenCode stores
-  for the provider's integration (after `opencode auth login`). No key is
-  needed when the provider is authenticated in OpenCode.
-* **Model:** `options.model` → `WEBSEARCH_MODEL` → OpenCode's default model when
-  it belongs to the same provider → provider preset default. Resolved once with
-  a 2 s startup budget; on timeout the preset is used immediately and a
-  background refresh updates it. Providers without a preset wait up to 2 s on
-  the first search, then retry with a cooldown.
-* **Endpoint:** `options.baseUrl` → provider preset
+* **API key:** deep requests use `options.deepApiKey` →
+  `WEBSEARCH_DEEP_API_KEY` first; otherwise `options.apiKey` → provider env var
+  (`DEEPSEEK_API_KEY` / `ANTHROPIC_API_KEY`, then `WEBSEARCH_API_KEY`) →
+  credential OpenCode stores for the provider's integration (after
+  `opencode auth login`). No key is needed when the provider is authenticated
+  in OpenCode.
+* **Model (`messages`):** `options.model` → `WEBSEARCH_MODEL` → OpenCode's
+  default model when it belongs to the same provider → provider preset default.
+  Resolved once with a 2 s startup budget; on timeout the preset is used
+  immediately and a background refresh updates it. Providers without a preset
+  wait up to 2 s on the first search, then retry with a cooldown. This lookup is
+  skipped for `native` and `deep`.
+* **Deep model:** `options.deepModel` → `WEBSEARCH_DEEP_MODEL` →
+  `deepseek-flash`. `model` does not apply to deep mode.
+* **Messages endpoint:** `options.baseUrl` → provider preset
   (`https://api.deepseek.com/anthropic/v1/messages`,
-  `https://api.anthropic.com/v1/messages`).
-* **`maxUses` / `thinking`:** option → env var → default.
+  `https://api.anthropic.com/v1/messages`). A `deepseek` provider cannot point
+  `baseUrl` at known non-DeepSeek hosts (`api.anthropic.com`, `api.openai.com`);
+  set the provider accordingly or use a custom proxy.
+* **Deep endpoint:** `options.deepBaseUrl`/`WEBSEARCH_DEEP_BASE_URL` →
+  `options.baseUrl` → the DeepSeek preset only when the provider is `deepseek`
+  and no `searchBaseUrl` is set. The explicit path must end in `/v1/messages`.
+  `searchBaseUrl` is native-only and never enables deep. Known non-DeepSeek
+  hosts (`api.anthropic.com`, `api.openai.com`, including trailing dots) are
+  rejected; custom endpoints are trusted as DeepSeek-compatible. When deep and
+  native proxy origins (scheme + host + port) differ,
+  `deepApiKey`/`WEBSEARCH_DEEP_API_KEY` is required.
+* **`maxUses` / `thinking` / `thinkingBudget`:** option → env var → default
+  (`messages` only; deep always enables thinking and never sends `max_uses` or
+  a budget). Thinking defaults to enabled for DeepSeek and disabled for
+  Anthropic/custom providers; explicit `enabled` sends `budget_tokens` in
+  1024–32767 (default 4096), clamped below `max_tokens`; `max_tokens` must be
+  greater than 1024 when a budget is used.
 * **`searchApi`:** option → `WEBSEARCH_SEARCH_API` → `native` when
   `searchBaseUrl` is set; otherwise `native` for `deepseek` unless a custom
-  `baseUrl` is set; `messages` for other providers.
+  `baseUrl` is set; `messages` for other providers. `deep` is accepted
+  explicitly but is never the default.
 * **Native base URL:** `options.searchBaseUrl` → env → derived from `baseUrl`
   by stripping its `/anthropic/v1/messages` or `/v1/messages` suffix (otherwise
-  set `searchBaseUrl`) → `https://api.deepseek.com`.
-* **`count` / `needContent` / `fetch`:** option → env var → default.
+  set `searchBaseUrl`) → `https://api.deepseek.com`. Any remaining `/v1` path
+  segment is rejected, for both explicit and derived values.
+* **`count` / `needContent` / `fetch`:** option → env var → default (native
+  only).
+
+URL options (`baseUrl`, `deepBaseUrl`, `searchBaseUrl`) reject raw whitespace
+and control characters; valid URLs are normalized before use.
 
 OpenCode interpolates `{file:...}` (and `{env:...}`) in config values, so the
 key can live in a file instead of the OS environment.
@@ -430,13 +592,15 @@ bun run lint        # biome check
 bun run format      # biome format --write
 ```
 
-The plugin is a thin wrapper: pure helpers (`buildRequestBody`, `dedupeSources`,
-`extractAnswerAndSources`, `mapNativeResults`, `toResults`, `toContent`,
-`toSourceObjects`, `resolveApiKey`, `resolveEndpoint`, `resolveModel`,
-`resolveProvider`, `resolveSearchApi`, `defaultSearchApi`,
+The plugin is a thin wrapper: pure helpers (`buildRequestBody`,
+`buildDeepRequestBody`, `dedupeSources`, `extractAnswerAndSources`,
+`mapNativeResults`, `toResults`, `toContent`, `toSourceObjects`,
+`resolveApiKey`, `resolveDeepEndpoint`, `resolveDeepModel`, `resolveEndpoint`,
+`resolveModel`, `resolveProvider`, `resolveSearchApi`, `defaultSearchApi`,
 `resolveSearchBaseUrl`, `resolveCount`, `resolveNeedContent`,
-`resolveFetchCount`, `resolveMaxUses`, `resolveThinking`) are exported
-separately and covered by unit tests with a mocked `fetch`.
+`resolveFetchCount`, `resolveMaxUses`, `resolveThinking`,
+`resolveThinkingBudget`, `supportsDeepSearch`) are exported separately and
+covered by unit tests with a mocked `fetch`.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -478,6 +642,7 @@ commit and creates a GitHub Release. See [CONTRIBUTING.md][contributing-url].
 
 - [x] Native DeepSeek Search & Fetch backend
 - [x] Native as the default for DeepSeek
+- [x] Deep Thinking Search
 - [x] Bun and Biome development toolchain
 - [ ] Optional client-side timeout for native Fetch
 - [ ] Retry/backoff for `429` and `5xx` responses
@@ -546,6 +711,7 @@ Issues: [https://github.com/OniVe/opencode-websearch-deepseek/issues][issues-url
 
 * [OpenCode][opencode-url] — plugin API and the built-in `websearch` tool.
 * [DeepSeek API docs][deepseek-url] — Search & Fetch reference.
+* [DeepSeek Web Tools][deepseek-web-tools-url] — `deepseek_web_search` and deep thinking search reference.
 * [Anthropic Messages API][anthropic-url] — the `web_search_20250305` server tool.
 * [Best-README-Template][best-readme-url] — README layout inspiration.
 * [shields.io][shields-url] — badges.
@@ -572,6 +738,8 @@ Issues: [https://github.com/OniVe/opencode-websearch-deepseek/issues][issues-url
 [opencode-url]: https://opencode.ai/docs/plugins
 [deepseek-shield]: https://img.shields.io/badge/DeepSeek-Search%20%26%20Fetch-4D6BFE?style=for-the-badge
 [deepseek-url]: https://api-docs.deepseek.com/api/search
+[deepseek-search-guide-url]: https://api-docs.deepseek.com/guides/search/
+[deepseek-web-tools-url]: https://api-docs.deepseek.com/guides/web_tools/
 [typescript-shield]: https://img.shields.io/badge/TypeScript-5.8-3178C6?style=for-the-badge&logo=typescript&logoColor=white
 [typescript-url]: https://www.typescriptlang.org/
 [biome-shield]: https://img.shields.io/badge/Biome-2.5-60A5FA?style=for-the-badge&logo=biome&logoColor=white

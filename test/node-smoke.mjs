@@ -28,13 +28,13 @@ globalThis.fetch = async (_url, init) => {
     JSON.stringify({
       content: [
         {
+          type: "web_search_tool_result",
+          content: [{ type: "web_search_result", url: "https://a.example/x", title: "A" }],
+        },
+        {
           type: "text",
           text: "ANSWER",
           citations: [{ url: "https://a.example/x", cited_text: "quote" }],
-        },
-        {
-          type: "web_search_tool_result",
-          content: [{ type: "web_search_result", url: "https://a.example/x", title: "A" }],
         },
       ],
     }),
@@ -67,7 +67,6 @@ globalThis.fetch = async () =>
   new Response(
     JSON.stringify({
       content: [
-        { type: "text", text: "PARTIAL" },
         {
           type: "web_search_tool_result",
           content: { type: "web_search_tool_result_error", error_code: "max_uses_exceeded" },
@@ -76,6 +75,7 @@ globalThis.fetch = async () =>
           type: "web_search_tool_result",
           content: [{ type: "web_search_result", url: "https://a.example/x", title: "A" }],
         },
+        { type: "text", text: "PARTIAL" },
       ],
     }),
     { status: 200 },
@@ -113,6 +113,55 @@ globalThis.fetch = async () =>
 const nativeResults = await native.execute({ query: "hi" }, {})
 assert.equal(nativeResults[0].url, "https://native.example/x")
 assert.equal(nativeResults[0].content, "S")
+
+const deep = await setupProvider({ searchApi: "deep", apiKey: "smoke-key" })
+let deepBody
+globalThis.fetch = async (url, init) => {
+  assert.equal(url, "https://api.deepseek.com/anthropic/v1/messages")
+  assert.equal(init.redirect, "error")
+  deepBody = JSON.parse(init.body)
+  return new Response(
+    JSON.stringify({
+      content: [
+        {
+          type: "web_search_tool_result",
+          content: [
+            {
+              type: "web_search_result",
+              url: "https://deep.example/x",
+              title: "D",
+              snippet: "deep snippet",
+            },
+          ],
+        },
+        {
+          type: "web_fetch_tool_result",
+          content: {
+            type: "web_fetch_result",
+            url: "https://deep.example/y",
+            content: { title: "E", source: { data: "" } },
+          },
+        },
+        {
+          type: "text",
+          text: "DEEP",
+          citations: [{ url: "https://deep.example/y", cited_text: "deep quote" }],
+        },
+      ],
+    }),
+    { status: 200 },
+  )
+}
+const deepResults = await deep.execute({ query: "hi" }, {})
+assert.equal(deepBody.model, "deepseek-flash")
+assert.deepEqual(deepBody.thinking, { type: "enabled" })
+assert.deepEqual(deepBody.tools, [{ type: "deepseek_web_search", name: "deepseek_web_search" }])
+assert.equal("max_uses" in deepBody.tools[0], false)
+assert.equal(deepResults[0].content, "DEEP")
+assert.equal(deepResults[1].url, "https://deep.example/x")
+assert.equal(deepResults[1].content, "deep snippet")
+assert.equal(deepResults[2].url, "https://deep.example/y")
+assert.equal(deepResults[2].content, "")
 
 const controller = new AbortController()
 globalThis.fetch = () => new Promise(() => {})
